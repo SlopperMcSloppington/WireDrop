@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+#ifdef _WIN32
+#include <sddl.h>
+#include <winternl.h>
+#else
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#endif
+constexpr U maxEntries = 512;
+struct Pinned {
+  fs::path location;
+  bool dir = false;
+  U size = 0;
+#ifdef _WIN32
+  HANDLE h = INVALID_HANDLE_VALUE;
+  ~Pinned() {
+    if (h != INVALID_HANDLE_VALUE)
+      CloseHandle(h);
+  }
+  void open(fs::path p, bool ancestor = false) {
+    location = p;
+    // Hold the entire chain without write/delete sharing, including reparse
+    // points.
+    h = CreateFileW(p.c_str(), ancestor ? FILE_READ_ATTRIBUTES : GENERIC_READ,
+                    FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                    nullptr);
+    BY_HANDLE_FILE_INFORMATION st{};
+    check(h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_DISK &&
+              GetFileInformationByHandle(h, &st) &&
+              !(st.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
+          "Cannot lock path. Links and busy files are unsupported.");
+    dir = st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    size = (U(st.nFileSizeHigh) << 32) | st.nFileSizeLow;
+  }
+  void readBlock(unsigned char *b, size_t n) {
+    DWORD got = 0;
+    check(ReadFile(h, b, DWORD(n), &got, nullptr) && got == n,
+          "Source read failed");
+  }
+#else
+  int h = -1;
+  ~Pinned() {
+    if (h >= 0)
+      ::close(h);
+  }
+  struct stat st{};
+  void open(fs::path p, bool ancestor = false) {
+    h = ::open(p.c_str(), O_PATH | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC |
+                              O_NOCTTY | (ancestor ? O_DIRECTORY : 0));
+    check(h >= 0 && !fstat(h, &st) &&
+              (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)),
+          "Cannot open path. Links and special files are unsupported.");
+    dir = S_ISDIR(st.st_mode);
+    size = st.st_size;
+    location = fs::path("/proc/self/fd") / to_string(h);
+    if (!dir) {
+      int readable = ::open(location.c_str(), O_RDONLY | O_CLOEXEC);
+      check(readable >= 0, "Cannot read selected file");
+      ::close(h);
+      h = readable;
+    }
+  }
+  void readBlock(unsigned char *b, size_t n) {
+    while (n) {
+      auto k = ::read(h, b, n);
+      if (k < 0 && errno == EINTR)
+        continue;
+      check(k > 0, "Source read failed");
+      b += k;
+      n -= k;
+    }
+  }
+#endif
+  Pinned() = default;
+  Pinned(const Pinned &) = delete;
+};
+struct Chain {
+  vector<unique_ptr<Pinned>> pins;
+  fs::path lock(fs::path path, bool destination) {
+    auto p = fs::absolute(path).lexically_normal();
+    auto here = p.root_path();
+#ifdef _WIN32
+    check(here.native().size() == 3 &&
+              GetDriveTypeW(here.c_str()) == DRIVE_FIXED,
+          "Select a fixed local drive");
+#endif
+#ifdef _WIN32
+    DWORD flags = 0;
+    check(GetVolumeInformationW(here.c_str(), nullptr, 0, nullptr, nullptr,
+                                &flags, nullptr, 0) &&
+              (flags & FILE_PERSISTENT_ACLS),
+          "Select a drive supporting file permissions");
+#endif
+    auto append = [&](const fs::path &x) {
+      pins.emplace_back(make_unique<Pinned>());
+      pins.back()->open(x, true);
+      check(pins.back()->dir, "Expected a folder");
+      here = pins.back()->location;
+    };
+    append(here);
+    auto parent = destination ? p : p.parent_path();
+    for (auto &part : parent.relative_path()) {
+      if (part.empty())
+        continue;
+#ifdef _WIN32
+      safeName(part.u8string());
+#endif
+      append(here / part);
+    }
+#ifndef _WIN32
+    if (destination) {
+      auto &st = pins.back()->st;
+      check(st.st_uid == geteuid() && !(st.st_mode & 0022),
+            "Choose a folder you own without group or public write access.");
+    }
+#endif
+    return destination ? here : here / p.filename();
+  }
+};
+struct Source {
+  Pinned file;
+  string name;
+  vector<unique_ptr<Source>> children;
+  void load(Job &j, fs::path p, U &count, int depth = 0) {
+    j.poll();
+    check(depth <= 64 && ++count <= maxEntries,
+          "Limit of 512 entries or 64 levels exceeded");
+    name = p.filename().u8string();
+    safeName(name);
+    file.open(p);
+    if (file.dir) {
+      for (auto &e : fs::directory_iterator(file.location)) {
+        children.emplace_back(make_unique<Source>());
+        children.back()->load(j, e.path(), count, depth + 1);
+      }
+    } else {
+      check(file.size <= INT64_MAX - j.total);
+      j.total += file.size;
+    }
+  }
+};
+struct Snapshot {
+  Chain parents;
+  Source root;
+  U count = 0;
+  void load(Job &j, fs::path p) { root.load(j, parents.lock(p, false), count); }
+};
+struct Stage {
+  fs::path path;
+#ifdef _WIN32
+  Pinned guard;
+#endif
+  void create(fs::path p, Chain &parent) {
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", SDDL_REVISION_1, &sd, nullptr));
+    // Atomically create and pin the private folder relative to the open parent.
+    auto name = p.filename().wstring();
+    UNICODE_STRING relative{};
+    relative.Buffer = name.data();
+    relative.Length = relative.MaximumLength =
+        USHORT(name.size() * sizeof(wchar_t));
+    OBJECT_ATTRIBUTES attr{};
+    InitializeObjectAttributes(&attr, &relative, OBJ_CASE_INSENSITIVE,
+                               parent.pins.back()->h, sd);
+    IO_STATUS_BLOCK io{};
+    HANDLE h = nullptr;
+    auto rc = NtCreateFile(
+        &h, FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, &attr, &io, nullptr,
+        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+    LocalFree(sd);
+    check(rc == 0 && h, "Cannot create a locked staging folder");
+    guard.h = h;
+#else
+    check(!mkdir(p.c_str(), 0700), "Cannot create private staging directory");
+#endif
+    path = p;
+  }
+  ~Stage() {
+#ifdef _WIN32
+    if (guard.h != INVALID_HANDLE_VALUE) {
+      // Do not resolve this name again after unlocking.
+      try {
+        for (auto &e : fs::directory_iterator(path)) {
+          error_code ec;
+          fs::remove_all(e.path(), ec);
+        }
+      } catch (...) {
+      }
+      FILE_DISPOSITION_INFO disposition{TRUE};
+      SetFileInformationByHandle(guard.h, FileDispositionInfo, &disposition,
+                                 sizeof disposition);
+      return;
+    }
+#endif
+    if (!path.empty()) {
+      error_code ec;
+      fs::remove_all(path, ec);
+    }
+  }
+};

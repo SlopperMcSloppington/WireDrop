@@ -25,7 +25,8 @@ using SOCKET = int;
 #include <fstream>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
-#include <mbedtls/pkcs5.h>
+#include <mbedtls/platform_util.h>
+#include <memory>
 #include <mbedtls/sha256.h>
 #include <mbedtls/ssl.h>
 #include <mutex>
@@ -141,9 +142,14 @@ struct Job {
     return status;
   }
   void poll() { check(!stop, "Cancelled"); }
-  void waitIO(SOCKET fd, bool output, bool forever = false) {
+  void waitIO(SOCKET fd, bool output, bool forever = false,
+              Clock::time_point until = Clock::time_point::max()) {
     for (int i = 0; forever || i < 300; i++) {
       poll();
+      check(Clock::now() < until, "Connection timed out");
+#ifndef _WIN32
+      check(fd >= 0 && fd < FD_SETSIZE, "Too many open files");
+#endif
       fd_set a;
       FD_ZERO(&a);
       FD_SET(fd, &a);
@@ -157,7 +163,34 @@ struct Job {
     throw runtime_error("Timed out. Check the IP and firewall.");
   }
 };
+string generateCode() {
+  unsigned char raw[16];
+  mbedtls_entropy_context e;
+  mbedtls_entropy_init(&e);
+  int rc = mbedtls_entropy_func(&e, raw, sizeof raw);
+  mbedtls_entropy_free(&e);
+  check(!rc, "Random generator failed");
+  string result;
+  for (auto c : raw) {
+    const char *d = "0123456789abcdef";
+    result += d[c >> 4];
+    result += d[c & 15];
+  }
+  mbedtls_platform_zeroize(raw, sizeof raw);
+  return result;
+}
+bool validCode(const string &s) {
+  return s.size() == 32 &&
+         s.find_first_not_of("0123456789abcdef") == string::npos;
+}
 struct TLS {
+  Clock::time_point deadline = Clock::time_point::max();
+  bool authenticated = false;
+  void within() {
+    j.poll();
+    check(Clock::now() < deadline, "Connection timed out");
+  }
+
   Job &j;
   SOCKET fd;
   bool sender;
@@ -188,14 +221,17 @@ struct TLS {
   int retry(int r, const char *msg) {
     j.poll();
     if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
-      j.waitIO(fd, r == MBEDTLS_ERR_SSL_WANT_WRITE);
+      within();
+      j.waitIO(fd, r == MBEDTLS_ERR_SSL_WANT_WRITE, false, deadline);
       return -1;
     }
     check(r >= 0, msg);
     return r;
   }
   void start(const string &pw) {
-    j.say("Checking password...");
+    check(validCode(pw), "Enter the generated 32-character key");
+    deadline = Clock::now() + chrono::seconds(8);
+    j.say("Checking key...");
     check(!mbedtls_ctr_drbg_seed(&rng, mbedtls_entropy_func, &entropy, nullptr,
                                  0),
           "Random source failed");
@@ -208,23 +244,23 @@ struct TLS {
     static const int suites[] = {
         MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, 0};
     mbedtls_ssl_conf_ciphersuites(&conf, suites);
-    unsigned char key[32];
-    const unsigned char id[] = "WireDrop-v1";
-    check(!mbedtls_pkcs5_pbkdf2_hmac_ext(
-        MBEDTLS_MD_SHA256, (const unsigned char *)pw.data(), pw.size(), id,
-        sizeof id - 1, 600000, 32, key));
-    check(!mbedtls_ssl_conf_psk(&conf, key, 32, id, sizeof id - 1));
+    const unsigned char id[] = "WireDrop-v1.0.1";
+    check(!mbedtls_ssl_conf_psk(&conf, (const unsigned char *)pw.data(),
+                                pw.size(), id, sizeof id - 1));
     check(!mbedtls_ssl_setup(&ssl, &conf));
     mbedtls_ssl_set_bio(&ssl, this, out, in, nullptr);
     while (retry(mbedtls_ssl_handshake(&ssl),
-                 "Authentication failed. Check password and restart sharing.") <
-           0) {
+                 "Authentication failed. Check the share key.") < 0) {
     }
+    within();
+    authenticated = true;
   }
   void io(void *ptr, size_t n, bool forward = true) {
+    deadline = Clock::now() + chrono::seconds(30);
     auto b = (unsigned char *)ptr;
     while (n) {
       j.poll();
+      within();
       size_t k = min<size_t>(16384, n);
       int r = retry(sender == forward ? mbedtls_ssl_write(&ssl, b, k)
                                       : mbedtls_ssl_read(&ssl, b, k),
@@ -271,38 +307,18 @@ void safeName(string s) {
                stem.substr(3) == "³")),
         err);
 }
-bool folder(fs::path p) {
-  auto t = fs::symlink_status(p);
-#ifdef _WIN32
-  check(!(GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT),
-        "Links are unsupported");
-#endif
-  check(fs::is_regular_file(t) || fs::is_directory(t),
-        "Only regular files and folders are supported");
-  return fs::is_directory(t);
-}
+#include "storage.h"
 struct Transfer : TLS {
   using TLS::TLS;
   vector<unsigned char> buf = vector<unsigned char>(262144);
   U entries = 0;
-  void scan(fs::path p, int depth = 0) {
-    j.poll();
-    check(depth <= 64 && ++entries <= 1000000,
-          "Folder too deep or too many entries");
-    safeName(p.filename().u8string());
-    if (folder(p)) {
-      for (auto &e : fs::directory_iterator(p))
-        scan(e.path(), depth + 1);
-    } else {
-      U n = fs::file_size(p);
-      check(n <= INT64_MAX - j.total);
-      j.total += n;
-    }
-  }
-  void stream(fs::path p, U n) {
+  void stream(fs::path p, U n, Pinned *src = nullptr) {
     check(n <= j.total - j.count, "Source size changed");
-    fstream f(p, ios::binary | (sender ? ios::in : ios::out | ios::trunc));
-    check(bool(f), "Cannot open file");
+    ofstream f;
+    if (!sender) {
+      f.open(p, ios::binary | ios::out);
+      check(bool(f), "Cannot create file");
+    }
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     struct Cleanup {
@@ -313,7 +329,7 @@ struct Transfer : TLS {
     while (n) {
       size_t k = min<U>(n, buf.size());
       if (sender)
-        check(bool(f.read((char *)buf.data(), k)), "Read failed");
+        src->readBlock(buf.data(), k);
       io(buf.data(), k);
       if (!sender)
         check(bool(f.write((char *)buf.data(), k)), "Disk write failed");
@@ -321,7 +337,8 @@ struct Transfer : TLS {
       j.count += k;
       n -= k;
     }
-    f.close();
+    if (!sender)
+      f.close();
     check(!f.fail(), "File close failed");
     unsigned char digest[32], peer[32];
     check(!mbedtls_sha256_finish(&ctx, digest));
@@ -329,20 +346,32 @@ struct Transfer : TLS {
     io(peer, 32);
     check(equal(peer, peer + 32, digest), "Checksum mismatch");
   }
-  string node(fs::path p, int depth = 0, bool end = false) {
+  void sendTree(Source &src) {
     j.poll();
-    string name = sender && !end ? p.filename().u8string() : "";
-    U len = number(name.size());
+    number(src.name.size());
+    io(src.name.data(), src.name.size());
+    number(src.file.dir ? UINT64_MAX : src.file.size);
+    if (src.file.dir) {
+      for (auto &child : src.children)
+        sendTree(*child);
+      number(0);
+    } else
+      stream({}, src.file.size, &src.file);
+  }
+  string node(fs::path p, int depth = 0) {
+    j.poll();
+    string name;
+    U len = number(0);
     if (!len) {
       check(depth > 0);
       return "";
     }
-    check(len <= 255 && depth <= 64 && ++entries <= 1000000,
+    check(len <= 255 && depth <= 64 && ++entries <= maxEntries,
           "Invalid folder tree");
     name.resize(len);
     io(name.data(), len);
     safeName(name);
-    if (!sender) {
+    {
       if (depth == 0)
         check(
             !fs::exists(fs::symlink_status(p.parent_path() / fs::u8path(name))),
@@ -350,51 +379,49 @@ struct Transfer : TLS {
       p /= fs::u8path(name);
       check(!fs::exists(fs::symlink_status(p)), "Duplicate filename");
     }
-    U n = number(sender ? (folder(p) ? UINT64_MAX : fs::file_size(p)) : 0);
+    U n = number(0);
     if (n == UINT64_MAX) {
-      if (sender) {
-        for (auto &e : fs::directory_iterator(p))
-          node(e.path(), depth + 1);
-        node({}, depth + 1, true);
-      } else {
-        check(fs::create_directory(p), "Cannot create folder");
-        while (!node(p, depth + 1).empty()) {
-        }
+      check(fs::create_directory(p), "Cannot create folder");
+      while (!node(p, depth + 1).empty()) {
       }
     } else
       stream(p, n);
     return name;
   }
-  void run(fs::path p, string password) {
+  void run(fs::path p, const string &password, Snapshot *snapshot = nullptr,
+           Chain *pinned = nullptr) {
+    Chain local;
+    Chain &dest = pinned ? *pinned : local;
+    if (!sender && !pinned)
+      p = dest.lock(p, true);
     start(password);
     j.total = number(j.total);
     check(j.total <= INT64_MAX);
     if (sender) {
       ack();
       j.say("Sending");
-      node(p);
+      check(snapshot != nullptr);
+      sendTree(snapshot->root);
       check(j.count == j.total, "Source changed");
       j.say("Waiting for verification...");
       ack();
     } else {
-      check(fs::space(p).available >= j.total, "Not enough free disk space");
+      U needed = j.total + maxEntries * 8192;
+#ifndef _WIN32
+      struct statvfs stats{};
+      check(!statvfs(p.c_str(), &stats) &&
+                (!stats.f_files || stats.f_favail > maxEntries * 2),
+            "Insufficient free file entries");
+#endif
+      check(fs::space(p).available >= needed, "Not enough free disk space");
       unsigned char rand[12];
       check(!mbedtls_ctr_drbg_random(&rng, rand, sizeof rand));
       string tmp = ".wiredrop-";
       for (auto c : rand)
         tmp += to_string(c) + "-";
       auto stage = p / (tmp + ".part");
-      check(fs::create_directory(stage), "Cannot create temporary folder");
-      struct Temp {
-        fs::path p;
-        ~Temp() {
-          error_code ec;
-          fs::remove_all(p, ec);
-        }
-      } temp{stage};
-#ifndef _WIN32
-      fs::permissions(stage, fs::perms::owner_all);
-#endif
+      Stage temp;
+      temp.create(stage, dest);
       ack();
       j.say("Receiving");
       auto name = fs::u8path(node(stage));
@@ -423,7 +450,7 @@ struct Transfer : TLS {
 void execute(Job &j, bool sender, Net net, string ip, string pass,
              string path) {
   try {
-    check(!pass.empty() && !path.empty(), "Enter a password and select a path");
+    check(validCode(pass) && !path.empty(), "Enter a valid share key and path");
     fs::path p = fs::absolute(fs::u8path(path)).lexically_normal();
     if (p.filename().empty())
       p = p.parent_path();
@@ -450,25 +477,39 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
           "Cannot bind LAN address. Port busy?");
     if (sender) {
       j.say("Checking selection...");
-      {
-        Transfer t(j, s.fd, true);
-        t.scan(p);
-      }
-      check(!listen(s.fd, 1));
+      Snapshot snapshot;
+      snapshot.load(j, p);
+      check(!listen(s.fd, 8));
       j.say("Sharing on " + net.label() + "   |   Waiting for receiver...");
       while (true) {
         j.waitIO(s.fd, false, true);
         sockaddr_in remote{};
         socklen_t len = sizeof remote;
-        Sock client(accept(s.fd, (sockaddr *)&remote, &len));
+        auto incoming = accept(s.fd, (sockaddr *)&remote, &len);
+        if (incoming == INVALID_SOCKET) {
+          j.poll();
+          this_thread::sleep_for(chrono::milliseconds(100));
+          continue;
+        }
+        Sock client(incoming);
         if (!net.allows(ntohl(remote.sin_addr.s_addr)))
           continue;
         client.setup();
-        Transfer(j, client.fd, true).run(p, pass);
+        Transfer session(j, client.fd, true);
+        try {
+          session.run(p, pass, &snapshot);
+        } catch (const runtime_error &) {
+          if (session.authenticated || j.stop)
+            throw;
+          j.say("Connection rejected. Still sharing on " + net.label());
+          this_thread::sleep_for(chrono::milliseconds(200));
+          continue;
+        }
         break;
       }
     } else {
-      check(fs::is_directory(p), "Select a destination folder");
+      Chain destination;
+      p = destination.lock(p, true);
       check(inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) == 1 &&
                 net.allows(ntohl(addr.sin_addr.s_addr)),
             "Enter a private IP on the selected subnet");
@@ -482,7 +523,7 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
         check(!getsockopt(s.fd, SOL_SOCKET, SO_ERROR, (char *)&e, &len) && !e,
               "Cannot connect. Check sender and firewall.");
       }
-      Transfer(j, s.fd, false).run(p, pass);
+      Transfer(j, s.fd, false).run(p, pass, nullptr, &destination);
     }
   } catch (const fs::filesystem_error &) {
     j.say("Filesystem error. Check path, permissions and available space.");

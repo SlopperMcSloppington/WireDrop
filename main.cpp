@@ -27,7 +27,7 @@ static void button(int x, int y, int w, int h, Fl_Color c) {
 #include <FL/Fl_Secret_Input.H>
 #include <FL/fl_ask.H>
 struct App {
-  Fl_Double_Window win{700, 267, "WireDrop 1.0"};
+  Fl_Double_Window win{700, 267, "WireDrop 1.0.1"};
   Fl_Button sendTab{8, 8, 100, 27, "Send"}, recvTab{108, 8, 100, 27, "Receive"};
   Fl_Choice local{351, 9, 185, 25, "Local address "};
   Fl_Button copyIP{543, 9, 149, 25, "Copy address"};
@@ -36,8 +36,8 @@ struct App {
   Fl_Button file{543, 77, 149, 25, "Choose file..."};
   Fl_Input path{109, 109, 426, 25, "Source "};
   Fl_Button dir{543, 109, 149, 25, "Folder..."};
-  Fl_Secret_Input pass{109, 141, 426, 25, "Password "};
-  Fl_Button reveal{543, 141, 149, 25, "Show password"};
+  Fl_Secret_Input pass{109, 141, 426, 25, "Share key "};
+  Fl_Button reveal{543, 141, 149, 25, "Show key"};
   Fl_Progress bar{8, 177, 527, 26};
   Fl_Button go{543, 177, 149, 26, "Start sharing"};
   Fl_Box line{8, 212, 684, 1}, info{8, 216, 684, 23, "Ready"},
@@ -53,10 +53,16 @@ struct App {
   void mode(bool send) {
     (sending ? src : dest) = path.value();
     sending = send;
+    pass.value("");
+    pass.readonly(send);
+    pass.type(FL_SECRET_INPUT);
+    reveal.label("Show key");
+    pass.redraw();
     path.value((send ? src : dest).c_str());
     sendTab.color(send ? fl_rgb_color(217, 231, 246) : FL_WHITE);
     recvTab.color(!send ? fl_rgb_color(217, 231, 246) : FL_WHITE);
-    header.label(send ? "   Share a file or folder"
+    header.label(send ? "   Start sharing to generate a one-time key. Use Show "
+                        "key to read it."
                       : "   Download to this computer");
     if (send) {
       file.show();
@@ -90,7 +96,7 @@ struct App {
       bool show = pass.type() == FL_SECRET_INPUT;
       pass.type(show ? FL_NORMAL_INPUT : FL_SECRET_INPUT);
       pass.redraw();
-      reveal.label(show ? "Hide password" : "Show password");
+      reveal.label(show ? "Hide key" : "Show key");
     }
     if (w == &dir || w == &file) {
       Fl_Native_File_Chooser c;
@@ -115,9 +121,19 @@ struct App {
           "No private LAN address. Connect to a LAN and reopen WireDrop.");
       return;
     }
-    if (!*path.value() || !*pass.value() || (!sending && !*addr.value())) {
-      info.label("Fill in all fields first.");
+    if (!*path.value() || (!sending && !validCode(pass.value())) ||
+        (!sending && !*addr.value())) {
+      info.label(
+          "Choose a path. Receiving requires an IP and a 32-character key.");
       return;
+    }
+    if (sending) {
+      try {
+        pass.value(generateCode().c_str());
+      } catch (...) {
+        info.label("Cannot generate a secure key");
+        return;
+      }
     }
     job = make_unique<Job>();
     timing = false;
@@ -133,7 +149,7 @@ struct App {
     for (int i = 0; i < win.children(); i++) {
       auto w = win.child(i);
       if (w == &go || w == &info || w == &bar || w == &hint || w == &header ||
-          w == &copyIP)
+          w == &copyIP || w == &reveal || (w == &pass && sending))
         continue;
       if (yes)
         w->activate();
@@ -169,6 +185,9 @@ struct App {
     }
     if (done) {
       worker.join();
+      pass.value("");
+      pass.type(FL_SECRET_INPUT);
+      reveal.label("Show key");
       if (status.find("Saved") == 0 || status.find("Transfer complete") == 0) {
         bar.value(100);
         bar.label("Verified");

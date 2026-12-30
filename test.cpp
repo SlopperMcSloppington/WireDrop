@@ -2,6 +2,57 @@
 #include <cassert>
 int main() {
   signal(SIGPIPE, SIG_IGN);
+  {
+    fs::create_directories("original/selected");
+    ofstream("original/selected/file") << "A";
+    fs::create_directory("alternate");
+    ofstream("alternate/file") << "B";
+    Snapshot snapshot;
+    Job j;
+    snapshot.load(j, "original/selected");
+    fs::rename("original/selected", "original/saved");
+    fs::create_directory_symlink("../alternate", "original/selected");
+    unsigned char first = 0;
+    snapshot.root.children.at(0)->file.readBlock(&first, 1);
+    assert(first == 'A');
+    try {
+      Snapshot bad;
+      Job b;
+      bad.load(b, "original/selected/file");
+      abort();
+    } catch (const runtime_error &) {
+    }
+    fs::create_directory("destination");
+    fs::permissions("destination", fs::perms::owner_all);
+    Chain chain;
+    auto here = chain.lock("destination", true);
+    fs::rename("destination", "moved");
+    fs::create_directory_symlink("alternate", "destination");
+    {
+      Stage stage;
+      stage.create(here / "private.part", chain);
+      assert(fs::is_directory("moved/private.part") &&
+             !fs::exists("alternate/private.part"));
+    }
+    assert(fs::is_empty("moved"));
+    try {
+      Chain bad;
+      bad.lock("destination", true);
+      abort();
+    } catch (const runtime_error &) {
+    }
+    fs::create_directory("limit");
+    for (U i = 0; i < maxEntries; i++)
+      ofstream(fs::path("limit") / to_string(i));
+    try {
+      Job b;
+      Snapshot bad;
+      bad.load(b, "limit");
+      abort();
+    } catch (const runtime_error &) {
+    }
+    printf("Pinned paths, link rejection and entry budget passed\n");
+  }
   Net n{0xc0a80104, 0xffffff00};
   assert(n.allows(0xc0a80105) && !n.allows(0xc0a80205) &&
          !n.allows(0xc0a801ff) && !n.allows(0x08080808));
@@ -14,11 +65,14 @@ int main() {
   }
   fs::create_directories("in/tree/empty");
   fs::create_directories("out");
+  fs::permissions("out", fs::perms::owner_all);
   ofstream("in/tree/zero");
   ofstream f("in/tree/data");
   for (int i = 0; i < 128; i++)
     f << string(262144, char(i));
   f.close();
+  auto code = generateCode();
+  assert(validCode(code) && !validCode("password"));
   for (int i = 0; i < 4; i++) {
     int sv[2];
     check(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
@@ -27,8 +81,9 @@ int main() {
       Sock sock(sv[0]);
       try {
         Transfer x(a, sock.fd, true);
-        x.scan("in/tree");
-        x.run("in/tree", "example pass");
+        Snapshot snap;
+        snap.load(a, "in/tree");
+        x.run("in/tree", code, &snap);
       } catch (exception &e) {
         a.say(e.what());
       }
@@ -43,7 +98,7 @@ int main() {
     {
       Sock sock(sv[1]);
       try {
-        Transfer(b, sock.fd, false).run("out", i ? "example pass" : "bad");
+        Transfer(b, sock.fd, false).run("out", i ? code : generateCode());
       } catch (exception &e) {
         b.say(e.what());
       }
