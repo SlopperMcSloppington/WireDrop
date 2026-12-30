@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WireDrop
+Comment=Share files over a private LAN
+Exec=/usr/bin/wiredrop
+Icon=folder-remote
+Categories=Network;FileTransfer;
+Terminal=false
