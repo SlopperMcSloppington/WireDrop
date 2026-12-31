@@ -28,4 +28,6 @@ expect_error 2 '--bind' --send sample --bind
 expect_error 2 '--limit' --send sample --limit
 expect_error 2 '--limit' --send sample --limit --compress
 expect_error 2 '--expire' --send sample --expire
+expect_error 2 "Invalid option" --send sample --accept
+"$cli" --help | grep -Fq -- "--accept"
 echo "CLI verification and missing arguments passed"

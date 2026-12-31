@@ -36,7 +36,7 @@ else
     root=$PWD
     (tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT; cd "$tmp"
      timeout 90 "$root/$name"
-     if [[ $name == test ]]; then diff -r in out; fi)
+     if [[ $name == test ]]; then diff -r in out/WireDrop-*; fi)
   done
   bash ../test-cli.sh "$PWD/wiredrop-cli"
 fi

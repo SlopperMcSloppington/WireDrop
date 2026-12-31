@@ -102,6 +102,32 @@ struct Pinned {
   Pinned() = default;
   Pinned(const Pinned &) = delete;
 };
+// Keep downloads out of directories that the OS or a shell may consume
+// automatically. The random receiver-owned wrapper is mandatory everywhere.
+inline void checkInboxPath(const fs::path &p) {
+  const char *why = "Choose a downloads folder outside startup and settings. "
+                    "Do not select your home folder itself.";
+  check(p != p.root_path(), why);
+#ifdef _WIN32
+  const auto *home = _wgetenv(L"USERPROFILE");
+  if (home && *home)
+    check(_wcsicmp(p.c_str(), fs::path(home).lexically_normal().c_str()) != 0,
+          why);
+#else
+  const auto *home = getenv("HOME");
+  if (home && *home)
+    check(p != fs::path(home).lexically_normal(), why);
+#endif
+  for (auto &part : p.relative_path()) {
+    auto name = part.u8string();
+    for (auto &c : name)
+      c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    check(name != ".ssh" && name != ".gnupg" && name != ".config" &&
+              name != "autostart" && name != "startup" && name != "profile.d" &&
+              name != "systemd" && name != "cron.d",
+          why);
+  }
+}
 struct Chain {
   // Each cache lives only as long as its snapshot. On Linux, x is relative
   // to a still-pinned parent via /proc/self/fd. Never resolve symlinks.
@@ -113,6 +139,8 @@ struct Chain {
       p = p.parent_path();
     check(destination || !p.filename().empty(),
           "Select a file or folder below the drive root");
+    if (destination)
+      checkInboxPath(p);
     auto here = p.root_path();
 #ifdef _WIN32
     check(here.native().size() == 3 &&
@@ -205,12 +233,112 @@ struct Snapshot {
   U count = 0;
   void load(Job &j, fs::path p) { root.load(j, parents.lock(p, false), count); }
 };
-struct Stage {
+// Never inherit read access from the destination. Owner-only creation modes
+// protect the first instant of each inode's lifetime, before ACL cleanup.
+#ifndef _WIN32
+#include <sys/xattr.h>
+inline void privateMode(int fd, bool directory) {
+  auto removeAcl = [&](const char *key) {
+    if (fremovexattr(fd, key) < 0)
+      check(errno == ENODATA || errno == ENOTSUP,
+            "Cannot remove inherited permissions");
+  };
+  removeAcl("system.posix_acl_access");
+  if (directory)
+    removeAcl("system.posix_acl_default");
+  mode_t mode = directory ? 0700 : 0600;
+  struct stat st{};
+  check(!fchmod(fd, mode) && !fstat(fd, &st) && st.st_uid == geteuid() &&
+            (st.st_mode & 07777) == mode &&
+            (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)),
+        "Destination cannot store private files");
+}
+#endif
+
+struct InboxDirectory {
   fs::path path;
+  InboxDirectory() = default;
+  InboxDirectory(const InboxDirectory &) = delete;
+#ifndef _WIN32
+  int fd = -1;
+  ~InboxDirectory() {
+    if (fd >= 0)
+      ::close(fd);
+  }
+  void createAt(int parent, const fs::path &full) {
+    auto name = full.filename();
+    check(!mkdirat(parent, name.c_str(), 0700), "Cannot create private folder");
+    path = full;
+    fd = openat(parent, name.c_str(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    check(fd >= 0, "Cannot open private folder");
+    privateMode(fd, true);
+  }
+#endif
+  void child(const InboxDirectory &parent, const fs::path &name) {
+    auto full = parent.path / name;
+#ifdef _WIN32
+    // Inherit the locked staging directory's owner/System ACL.
+    check(CreateDirectoryW(full.c_str(), nullptr), "Cannot create folder");
+    path = full;
+#else
+    createAt(parent.fd, full);
+#endif
+  }
+};
+
+struct IncomingFile {
+  IncomingFile() = default;
+  IncomingFile(const IncomingFile &) = delete;
+#ifdef _WIN32
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  void open(const InboxDirectory &, const fs::path &p) {
+    handle = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(handle != INVALID_HANDLE_VALUE, "Cannot create file");
+  }
+  void write(const unsigned char *data, size_t n) {
+    DWORD written;
+    check(WriteFile(handle, data, DWORD(n), &written, nullptr) && written == n,
+          "Disk write failed");
+  }
+  bool closeFile() {
+    HANDLE h = handle;
+    handle = INVALID_HANDLE_VALUE;
+    return h == INVALID_HANDLE_VALUE || CloseHandle(h);
+  }
+#else
+  int fd = -1;
+  void open(const InboxDirectory &parent, const fs::path &p) {
+    fd = openat(parent.fd, p.filename().c_str(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    check(fd >= 0, "Cannot create private file");
+    privateMode(fd, false);
+  }
+  void write(const unsigned char *data, size_t n) {
+    while (n) {
+      auto k = ::write(fd, data, n);
+      if (k < 0 && errno == EINTR)
+        continue;
+      check(k > 0, "Disk write failed");
+      data += k;
+      n -= k;
+    }
+  }
+  bool closeFile() {
+    int h = fd;
+    fd = -1;
+    return h < 0 || ::close(h) == 0;
+  }
+#endif
+  ~IncomingFile() { closeFile(); }
+};
+
+struct Stage : InboxDirectory {
 #ifdef _WIN32
   Pinned guard;
 #endif
-  void create(fs::path p, [[maybe_unused]] Chain &parent) {
+  void create(fs::path p, Chain &parent) {
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR sd = nullptr;
     check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -233,10 +361,10 @@ struct Stage {
     LocalFree(sd);
     check(rc == 0 && h, "Cannot create a locked staging folder");
     guard.h = h;
-#else
-    check(!mkdir(p.c_str(), 0700), "Cannot create private staging directory");
-#endif
     path = p;
+#else
+    createAt(parent.leaf->h, p);
+#endif
   }
   ~Stage() {
 #ifdef _WIN32

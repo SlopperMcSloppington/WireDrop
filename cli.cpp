@@ -138,11 +138,14 @@ int runCLI(vector<string> args) {
   signal(SIGPIPE, SIG_IGN);
 #endif
   if (args.empty() || args[0] == "--help") {
-    cout << "WireDrop 1.1.1\n  --send FILE [FILE ...] [--compress] [--expire "
-            "MIN]\n  --receive IP --destination DIR [--no-verify]\n  --verify "
+    cout << "WireDrop 1.1.2\n  --send FILE [FILE ...] [--compress] [--expire "
+            "MIN]\n  --receive IP --destination DIR [--no-verify] [--accept]\n "
+            " --verify "
             "FILE [SHA256]\n  --list\nNetwork options: --bind LOCAL_IP --limit "
             "KiB/s (0 or >=16)\nEnter the receive key on stdin. During "
-            "transfer press p then Enter to pause/resume, q to cancel.\n";
+            "transfer press p then Enter to pause/resume, q to cancel.\n"
+            "Review downloads before saving. Use --accept to pre-approve "
+            "an expected transfer in a script.\n";
     return 0;
   }
   auto nets = networks();
@@ -183,6 +186,8 @@ int runCLI(vector<string> args) {
             optionValue(value("Missing minutes after --expire"), 1, 10080);
       else if (sender && a == "--compress")
         j.compress = true;
+      else if (!sender && a == "--accept")
+        j.autoAccept = true;
       else if (!sender && a == "--no-verify")
         j.verifyDisk = false;
       else if (!sender && a == "--destination")
@@ -209,12 +214,37 @@ int runCLI(vector<string> args) {
       key = generateCode();
       cout << "IP: " << adapter->label() << "\nKey: " << key << endl;
     } else {
+#ifdef _WIN32
+      DWORD consoleMode;
+      bool interactive =
+          GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &consoleMode);
+#else
+      bool interactive = isatty(STDIN_FILENO);
+#endif
+      check(
+          interactive || j.autoAccept,
+          "Review requires a terminal. Use --accept for an expected transfer.");
       cerr << spaceText(path) << "\n";
       key = promptKey();
     }
     worker = thread(execute, ref(j), sender, *adapter, ip, key, path);
   }
+  bool shown = false;
   while (!j.done) {
+    if (!shown && j.review == Review::Pending) {
+      shown = true;
+#ifdef _WIN32
+      FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+#else
+      tcflush(STDIN_FILENO, TCIFLUSH);
+#endif
+      cerr << "\nReview files for " << j.inbox << "\n";
+      for (const auto &line : j.manifest)
+        cerr << line << "\n";
+      cerr << "Save these files? Enter y to save or n to discard within two "
+              "minutes. "
+           << flush;
+    }
     if (interrupted)
       j.stop = true;
 #ifdef _WIN32
@@ -236,19 +266,29 @@ int runCLI(vector<string> args) {
       char c;
       if (read(0, &c, 1) == 1) {
 #endif
-        if (c == 'p')
+        if (shown && j.review == Review::Pending &&
+            (c == 'y' || c == 'Y' || c == 'n' || c == 'N')) {
+          auto pending = Review::Pending;
+          j.review.compare_exchange_strong(pending, (c == 'y' || c == 'Y')
+                                                        ? Review::Accept
+                                                        : Review::Decline);
+        }
+        if (c == 'p' && !shown)
           j.paused = !j.paused;
         if (c == 'q')
           j.stop = true;
       }
     }
-    cerr << "\r" << left << setw(52) << j.readStatus() << " "
-         << (j.verifying ? j.verified.load() : j.count.load()) << "/" << j.total
-         << " bytes    " << flush;
+    if (!shown)
+      cerr << "\r" << left << setw(52) << j.readStatus() << " "
+           << (j.verifying ? j.verified.load() : j.count.load()) << "/"
+           << j.total << " bytes    " << flush;
     j.waitForCompletion(chrono::milliseconds(200));
   }
   worker.join();
   cerr << "\n" << j.readStatus() << "\n" << j.summary() << "\n";
+  if (j.success && !j.inbox.empty())
+    cerr << "Saved in " << j.inbox << " inside the destination.\n";
   if (!j.digest.empty())
     cout << j.digest << "\n";
   return j.success ? 0 : 1;

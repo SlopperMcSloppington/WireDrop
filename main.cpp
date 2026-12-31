@@ -3,6 +3,7 @@
 #include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
+#include <FL/Fl_Browser.H>
 #include <FL/Fl_Choice.H>
 #include <FL/Fl_Double_Window.H>
 #include <FL/Fl_Input.H>
@@ -49,8 +50,56 @@ struct DropWindow : Fl_Double_Window {
     return Fl_Double_Window::handle(ev);
   }
 };
+// This window and its widgets are created and destroyed on the FLTK thread.
+// Closing or pressing Escape is equivalent to discarding the staged files.
+struct ReviewBox {
+  Job &job;
+  Fl_Double_Window window{670, 414, "WireDrop - Review download"};
+  Fl_Box heading{14, 9, 642, 25, "Review the incoming files"};
+  Fl_Box location{14, 34, 642, 24};
+  Fl_Browser files{14, 64, 642, 246};
+  Fl_Box note{14, 318, 642, 40,
+              "Only save files you expected from a trusted sender.\n"
+              "This download will be discarded if you don't decide within two "
+              "minutes."};
+  Fl_Button discard{412, 367, 112, 31, "Discard"};
+  Fl_Button save{536, 367, 120, 31, "Save files"};
+  static void respond(Fl_Widget *w, void *p) {
+    auto &box = *static_cast<ReviewBox *>(p);
+    auto pending = Review::Pending;
+    box.job.review.compare_exchange_strong(
+        pending, w == &box.save ? Review::Accept : Review::Decline);
+    box.window.hide();
+  }
+  explicit ReviewBox(Job &j) : job(j) {
+    window.end();
+    window.set_modal();
+    window.callback(respond, this);
+    save.callback(respond, this);
+    discard.callback(respond, this);
+    for (auto b : {&heading, &location, &note}) {
+      b->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_CLIP);
+      b->labelsize(13);
+    }
+    heading.labelfont(FL_HELVETICA_BOLD);
+    location.copy_label(
+        ("New folder  /  " + j.inbox + "     |     " + to_string(j.files) +
+         (j.files == 1 ? " file     |     " : " files     |     ") +
+         to_string(j.total) + " bytes")
+            .c_str());
+    files.format_char(0);
+    files.textfont(FL_COURIER);
+    files.textsize(13);
+    for (const auto &row : j.manifest)
+      files.add(row.c_str());
+    window.resizable(files);
+    window.size_range(670, 414);
+    window.show();
+    discard.take_focus();
+  }
+};
 struct App {
-  DropWindow win{716, 390, "WireDrop 1.1.1"};
+  DropWindow win{716, 390, "WireDrop 1.1.2"};
   Tray tray{win};
   Fl_Button sendTab{8, 8, 92, 27, "Send"}, recvTab{100, 8, 92, 27, "Receive"},
       verifyTab{192, 8, 92, 27, "Verify file"},
@@ -87,6 +136,7 @@ struct App {
   string dest;
   int page = 0;
   unique_ptr<Job> job;
+  unique_ptr<ReviewBox> review;
   thread worker;
   bool busy() { return worker.joinable(); }
   static void visible(Fl_Widget &w, bool yes) {
@@ -183,12 +233,13 @@ struct App {
     clearVerification();
     go.label(send ? "Start sharing" : receive ? "Download" : "Calculate");
     pause.deactivate();
-    footer.label(send ? "   A new key is generated when sharing starts. Expiry "
-                        "applies while waiting."
-                 : receive ? "   Select a private folder. Keep both apps open "
-                             "for automatic resume."
-                           : "   Checks stay on this computer. Drop a file "
-                             "anywhere in this window.");
+    footer.label(
+        send ? "   A new key is generated when sharing starts. Expiry "
+               "applies while waiting."
+        : receive
+            ? "   Choose a downloads folder. Review the files before saving."
+            : "   Checks stay on this computer. Drop a file "
+              "anywhere in this window.");
     win.redraw();
   }
   void choose(vector<string> paths) {
@@ -318,6 +369,9 @@ struct App {
       return;
     }
     check(*path.value(), "Choose a path first");
+    if (page == 1)
+      footer.label("   Files stay in a new private folder. Review the list "
+                   "before saving.");
     job = make_unique<Job>();
     clearVerification();
     if (page == 2)
@@ -346,6 +400,10 @@ struct App {
     if (!busy())
       return;
     bool done = job->done;
+    if (!done && !review && job->review == Review::Pending) {
+      tray.restore();
+      review = make_unique<ReviewBox>(*job);
+    }
     info.copy_label(job->readStatus().c_str());
     if (job->active)
       pause.activate();
@@ -374,6 +432,10 @@ struct App {
     }
     if (done) {
       worker.join();
+      review.reset();
+      if (page == 1 && job->success)
+        footer.copy_label(
+            ("   Saved inside the destination  /  " + job->inbox).c_str());
       enable(true);
       go.activate();
       pause.deactivate();

@@ -110,6 +110,34 @@ int main() {
   Net n{0xc0a80104, 0xffffff00};
   assert(n.allows(0xc0a80105) && !n.allows(0xc0a80205) &&
          !n.allows(0xc0a801ff) && !n.allows(0x08080808));
+  {
+    Admission pool;
+    const unsigned a = 0xc0a80105, b = 0xc0a80106;
+    auto now = Clock::now();
+    assert(pool.allow(n, a, 0, now));
+    assert(!pool.allow(n, b, a, now));
+    assert(!pool.allow(n, 0xc0a80205, 0, now));
+    assert(pool.allow(n, a, a, now));
+    pool.pending.resize(Admission::perAddress);
+    for (auto &peer : pool.pending)
+      peer.ip = a;
+    assert(!pool.allow(n, a, 0, now) && pool.allow(n, b, 0, now));
+    pool.pending.resize(Admission::capacity);
+    assert(!pool.allow(n, b, 0, now));
+    pool.pending.clear();
+    assert(pool.allow(n, a, 0, now) && pool.allow(n, a, 0, now));
+    assert(!pool.allow(n, a, 0, now));
+    assert(pool.allow(n, a, 0, now + chrono::seconds(1)));
+    for (auto blocked :
+         {"/", "/data/.ssh/keys", "/data/Startup", "/data/.config"}) {
+      try {
+        checkInboxPath(blocked);
+        abort();
+      } catch (const runtime_error &) {
+      }
+    }
+    puts("Admission budgets, reconnect address and destination checks passed");
+  }
   for (auto s : {"..", "con", "a/b", "x:y", "\\test"}) {
     try {
       safeName(s);
@@ -150,19 +178,27 @@ int main() {
     puts("Read-back detects changed, truncated and extended files");
   }
   assert(validCode(code) && !validCode("password"));
-  for (int i = 0; i < 5; i++) {
+  ofstream(".sample") << "expected";
+  auto previousMask = umask(0);
+  for (int i = 0; i < 6; i++) {
     int sv[2];
     check(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
     Job a, b;
     b.verifyDisk = i != 4;
-    if (i == 4) fs::rename("out/tree","verified-tree");
+    b.autoAccept = i == 4;
+    if (i == 4 || i == 5) {
+      fs::create_directory(i == 4 ? "skip" : "single");
+      fs::permissions(i == 4 ? "skip" : "single", fs::perms::owner_all);
+    }
+    const char *input = i == 5 ? ".sample" : "in/tree";
+    const char *dest = i == 4 ? "skip" : i == 5 ? "single" : "out";
     thread t([&] {
       Sock sock(sv[0]);
       try {
         Transfer x(a, sock.fd, true);
         Snapshot snap;
-        snap.load(a, "in/tree");
-        x.run("in/tree", code, &snap);
+        snap.load(a, input);
+        x.run(input, code, &snap);
       } catch (exception &e) {
         a.say(e.what());
       }
@@ -172,12 +208,22 @@ int main() {
         while (b.count < 262144 && !b.done)
           this_thread::sleep_for(chrono::milliseconds(1));
         b.stop = true;
+      } else if (i >= 2 && !b.autoAccept) {
+        while (!b.done && b.review != Review::Pending)
+          this_thread::sleep_for(chrono::milliseconds(1));
+        assert(b.review == Review::Pending);
+        assert(b.inbox.rfind("WireDrop-", 0) == 0);
+        assert(!fs::exists(fs::path(dest) / b.inbox));
+        assert(b.manifest.size() == (i == 5 ? 1 : 4));
+        if (i == 5)
+          assert(b.manifest[0].find(".sample") != string::npos);
+        b.review = i == 3 ? Review::Decline : Review::Accept;
       }
     });
     {
       Sock sock(sv[1]);
       try {
-        Transfer(b, sock.fd, false).run("out", i ? code : generateCode());
+        Transfer(b, sock.fd, false).run(dest, i ? code : generateCode());
       } catch (exception &e) {
         b.say(e.what());
       }
@@ -187,12 +233,37 @@ int main() {
     t.join();
     printf("%s | %s\n", a.status.c_str(), b.status.c_str());
     fflush(stdout);
-    assert((i == 2) == (b.status == "Saved and verified."));
+    bool accepted = i == 2 || i >= 4;
+    assert(b.success == accepted && a.success == accepted);
     if (i == 2) assert(b.verified == b.total && b.verifying && a.verifying);
     if (i == 4) assert(!b.verifying && b.status.find("Saved. Stream verified") == 0);
     if (i < 2)
       assert(fs::is_empty("out"));
+    if (i == 3) {
+      assert(!fs::exists(fs::path("out") / b.inbox));
+      assert(distance(fs::directory_iterator("out"),
+                      fs::directory_iterator{}) == 1);
+    }
+    if (accepted) {
+      auto container = fs::path(dest) / b.inbox;
+      assert(fs::is_directory(container));
+      auto mode = [](auto path) {
+        struct stat st{};
+        assert(!stat(path.c_str(), &st));
+        assert((st.st_mode & 07777) == (S_ISDIR(st.st_mode) ? 0700 : 0600));
+      };
+      mode(container);
+      for (auto &entry : fs::recursive_directory_iterator(container))
+        mode(entry.path());
+      if (i == 5)
+        assert(!fs::exists("single/.sample") &&
+               fs::file_size(container / ".sample") == 8);
+      else
+        assert(fs::is_directory(container / "tree/empty") &&
+               fs::file_size(container / "tree/zero") == 0);
+    }
   }
-  assert(fs::is_directory("out/tree/empty") &&
-         fs::file_size("out/tree/zero") == 0);
+  umask(previousMask);
+  puts("Private wrapper, review, decline, modes and single-item isolation "
+       "passed");
 }

@@ -137,7 +137,13 @@ bool again() {
   return errno == EAGAIN || errno == EINTR || errno == EINPROGRESS;
 #endif
 }
+enum class Review { Idle, Pending, Accept, Decline };
 struct Job {
+  // The worker publishes a complete, immutable list before setting Pending.
+  vector<string> manifest;
+  string inbox;
+  bool autoAccept = false;
+  atomic<Review> review{Review::Idle};
   string digest;
   vector<string> paths;
   bool compress = false, success = false;
@@ -233,6 +239,7 @@ bool validCode(const string &s) {
   return s.size() == 32 &&
          s.find_first_not_of("0123456789abcdef") == string::npos;
 }
+#include "admission.h"
 struct TLS {
   Clock::time_point deadline = Clock::time_point::max();
   bool authenticated = false, transportValid = true;
@@ -244,33 +251,16 @@ struct TLS {
   Job &j;
   SOCKET fd;
   bool sender;
-  mbedtls_ssl_context ssl;
-  mbedtls_ssl_config conf;
-  mbedtls_entropy_context entropy;
-  mbedtls_ctr_drbg_context rng;
-  TLS(Job &job, SOCKET f, bool s) : j(job), fd(f), sender(s) {
-    mbedtls_ssl_init(&ssl);
-    mbedtls_ssl_config_init(&conf);
-    mbedtls_entropy_init(&entropy);
-    mbedtls_ctr_drbg_init(&rng);
-  }
+  unique_ptr<Channel> channel;
+  SOCKET listener = INVALID_SOCKET;
+  Net subnet{};
+  unsigned peerIP = 0;
+  TLS(Job &job, SOCKET f, bool s) : j(job), fd(f), sender(s) {}
   bool peerClosed = false;
   ~TLS() {
-    if (authenticated && transportValid && !peerClosed &&
+    if (channel && authenticated && transportValid && !peerClosed &&
         std::uncaught_exceptions())
-      mbedtls_ssl_close_notify(&ssl);
-    mbedtls_ssl_free(&ssl);
-    mbedtls_ssl_config_free(&conf);
-    mbedtls_ctr_drbg_free(&rng);
-    mbedtls_entropy_free(&entropy);
-  }
-  static int out(void *p, const unsigned char *b, size_t n) {
-    int r = send(((TLS *)p)->fd, (const char *)b, int(n), 0);
-    return r < 0 && again() ? MBEDTLS_ERR_SSL_WANT_WRITE : r;
-  }
-  static int in(void *p, unsigned char *b, size_t n) {
-    int r = recv(((TLS *)p)->fd, (char *)b, int(n), 0);
-    return r < 0 && again() ? MBEDTLS_ERR_SSL_WANT_READ : r;
+      mbedtls_ssl_close_notify(&channel->ssl);
   }
   int retry(int r, const char *msg) {
     j.poll();
@@ -286,31 +276,23 @@ struct TLS {
     check(r >= 0, msg);
     return r;
   }
-  void start(const string &pw) {
+  void start(const string &pw,
+             Clock::time_point until = Clock::time_point::max()) {
     check(validCode(pw), "Enter the generated 32-character key");
-    deadline = Clock::now() + chrono::seconds(8);
-    j.say("Checking key...");
-    check(!mbedtls_ctr_drbg_seed(&rng, mbedtls_entropy_func, &entropy, nullptr,
-                                 0),
-          "Random source failed");
-    check(!mbedtls_ssl_config_defaults(
-        &conf, sender ? MBEDTLS_SSL_IS_SERVER : MBEDTLS_SSL_IS_CLIENT,
-        MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT));
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &rng);
-    mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
-    mbedtls_ssl_conf_min_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
-    static const int suites[] = {
-        MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, 0};
-    mbedtls_ssl_conf_ciphersuites(&conf, suites);
-    const unsigned char id[] = "WireDrop-v1.1";
-    check(!mbedtls_ssl_conf_psk(&conf, (const unsigned char *)pw.data(),
-                                pw.size(), id, sizeof id - 1));
-    check(!mbedtls_ssl_setup(&ssl, &conf));
-    mbedtls_ssl_set_bio(&ssl, this, out, in, nullptr);
-    while (retry(mbedtls_ssl_handshake(&ssl),
-                 "Authentication failed. Check the share key.") < 0) {
+    channel.reset();
+    if (listener != INVALID_SOCKET) {
+      channel = admit(j, listener, subnet, pw, peerIP, until);
+      fd = channel->fd;
+    } else {
+      deadline = min(until, Clock::now() + chrono::seconds(8));
+      j.say("Checking key...");
+      channel = make_unique<Channel>(fd);
+      channel->configure(pw, sender);
+      while (retry(mbedtls_ssl_handshake(&channel->ssl),
+                   "Authentication failed. Check the share key.") < 0) {
+      }
+      within();
     }
-    within();
     authenticated = true;
     if (!j.connected) {
       j.started = Clock::now();
@@ -325,8 +307,8 @@ struct TLS {
       j.poll();
       within();
       size_t k = min<size_t>(16384, n);
-      int r = retry(sender == forward ? mbedtls_ssl_write(&ssl, b, k)
-                                      : mbedtls_ssl_read(&ssl, b, k),
+      int r = retry(sender == forward ? mbedtls_ssl_write(&channel->ssl, b, k)
+                                      : mbedtls_ssl_read(&channel->ssl, b, k),
                     "Secure connection interrupted");
       if (r < 0)
         continue;
@@ -350,16 +332,12 @@ struct TLS {
       try {
         transportValid = false;
         peerClosed = false;
-        replacement.reset();
-        replacement = reopen(until);
-        fd = replacement->fd;
-        mbedtls_ssl_free(&ssl);
-        mbedtls_ssl_config_free(&conf);
-        mbedtls_ctr_drbg_free(&rng);
-        mbedtls_ssl_init(&ssl);
-        mbedtls_ssl_config_init(&conf);
-        mbedtls_ctr_drbg_init(&rng);
-        start(secret);
+        if (listener == INVALID_SOCKET) {
+          replacement.reset();
+          replacement = reopen(until);
+          fd = replacement->fd;
+        }
+        start(secret, until);
         transportValid = true;
         unsigned char own[8], peer[8];
         for (int i = 0; i < 8; i++)
@@ -405,7 +383,7 @@ struct TLS {
           ++sequence;
         return;
       } catch (const runtime_error &) {
-        if (!reopen || j.stop || peerClosed)
+        if ((!reopen && listener == INVALID_SOCKET) || j.stop || peerClosed)
           throw;
         // Close the old transport before asking the peer to resume.
 #ifdef _WIN32
@@ -470,6 +448,7 @@ struct TLS {
   // Only the final acknowledgement can be preceded by read-back progress.
   void waitForSave() {
     U last = 0;
+    Clock::time_point reviewEnd{};
     for (;;) {
       unsigned char kind = 0;
       io(&kind, 1, false);
@@ -477,7 +456,16 @@ struct TLS {
         j.verifyDisk = kind == 1;
         return;
       }
-      check(kind == 2, "Invalid verification response");
+      if (kind == 4) {
+        if (reviewEnd == Clock::time_point{})
+          reviewEnd = Clock::now() + chrono::seconds(135);
+        check(Clock::now() < reviewEnd, "Receiver review timed out");
+        j.say("Waiting for receiver approval...");
+        continue;
+      }
+      check(kind != 5, "Receiver declined or review timed out");
+      check(kind == 2 && reviewEnd == Clock::time_point{},
+            "Invalid verification response");
       unsigned char bytes[8];
       io(bytes, sizeof bytes, false);
       U progress = 0;
@@ -597,13 +585,14 @@ struct Transfer : TLS {
     check(checked == j.total, "Incomplete read-back");
     j.poll();
   }
-  void stream(fs::path p, U n, Pinned *src = nullptr) {
+  void stream(fs::path p, U n, Pinned *src = nullptr,
+              const InboxDirectory *parent = nullptr) {
     check(n <= j.total - j.count, "Source size changed");
     const U size = n;
-    ofstream f;
+    IncomingFile f;
     if (!sender) {
-      f.open(p, ios::binary | ios::out);
-      check(bool(f), "Cannot create file");
+      check(parent != nullptr);
+      f.open(*parent, p);
     }
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
@@ -641,7 +630,7 @@ struct Transfer : TLS {
         }
       }
       if (!sender)
-        check(bool(f.write((char *)buf.data(), k)), "Disk write failed");
+        f.write(buf.data(), k);
       check(!mbedtls_sha256_update(&ctx, buf.data(), k));
       j.count += k;
       n -= k;
@@ -649,8 +638,7 @@ struct Transfer : TLS {
     if (sender)
       check(src->unchanged(), "Source changed while sharing. Please retry.");
     else
-      f.close();
-    check(!f.fail(), "File close failed");
+      check(f.closeFile(), "File close failed");
     unsigned char digest[32], peer[32];
     check(!mbedtls_sha256_finish(&ctx, digest));
     copy_n(digest, 32, peer);
@@ -674,35 +662,78 @@ struct Transfer : TLS {
     } else
       stream({}, src.file.size, &src.file);
   }
-  string node(fs::path p, int depth = 0) {
+  void reviewDownload() {
+    if (j.autoAccept)
+      return;
+    j.say("Review incoming files before saving");
+    j.review = Review::Pending;
+    const auto end = Clock::now() + chrono::minutes(2);
+    auto next = Clock::now();
+    while (j.review == Review::Pending && Clock::now() < end) {
+      j.poll();
+      if (Clock::now() >= next) {
+        unsigned char waiting = 4;
+        io(&waiting, 1, false);
+        next = Clock::now() + chrono::seconds(4);
+      }
+      this_thread::sleep_for(chrono::milliseconds(50));
+    }
+    j.poll();
+    if (j.review != Review::Accept || Clock::now() >= end) {
+      j.review = Review::Decline;
+      unsigned char declined = 5;
+      reopen = {};
+      io(&declined, 1, false);
+      throw runtime_error("Download declined or review timed out");
+    }
+  }
+  // Escape untrusted bytes for terminal and GUI display. Indentation shows
+  // the exact tree, including empty directories, without expanding long paths.
+  static string describe(const string &name, U n, int depth) {
+    static const char hex[] = "0123456789abcdef";
+    string line(depth * 2, ' ');
+    line += n == UINT64_MAX ? "[Folder] " : "[File] ";
+    line += '"';
+    for (unsigned char c : name) {
+      if (c >= 32 && c < 127)
+        line += char(c);
+      else {
+        line += "\\x";
+        line += hex[c >> 4];
+        line += hex[c & 15];
+      }
+    }
+    line += '"';
+    if (n != UINT64_MAX)
+      line += "  (" + to_string(n) + " bytes)";
+    return line;
+  }
+  bool node(const InboxDirectory &parent, int depth = 0) {
     j.poll();
     string name;
     U len = number(0);
     if (!len) {
       check(depth > 0);
-      return "";
+      return false;
     }
     check(len <= 255 && depth <= 64 && ++entries <= maxEntries,
           "Invalid folder tree");
     name.resize(len);
     io(name.data(), len);
     safeName(name);
-    {
-      if (depth == 0)
-        check(
-            !fs::exists(fs::symlink_status(p.parent_path() / fs::u8path(name))),
-            "Destination already exists. Choose another folder.");
-      p /= fs::u8path(name);
-      check(!fs::exists(fs::symlink_status(p)), "Duplicate filename");
-    }
+    auto component = fs::u8path(name);
+    check(!component.has_root_path() && component == component.filename(),
+          "Invalid filename");
     U n = number(0);
+    j.manifest.push_back(describe(name, n, depth));
     if (n == UINT64_MAX) {
-      check(fs::create_directory(p), "Cannot create folder");
-      while (!node(p, depth + 1).empty()) {
+      InboxDirectory child;
+      child.child(parent, component);
+      while (node(child, depth + 1)) {
       }
     } else
-      stream(p, n);
-    return name;
+      stream(parent.path / component, n, nullptr, &parent);
+    return true;
   }
   void run(fs::path p, const string &password, Snapshot *snapshot = nullptr,
            Chain *pinned = nullptr) {
@@ -733,29 +764,30 @@ struct Transfer : TLS {
             "Insufficient free file entries");
 #endif
       check(fs::space(p).available >= needed, "Not enough free disk space");
-      unsigned char rand[12];
-      check(!mbedtls_ctr_drbg_random(&rng, rand, sizeof rand));
-      string tmp = ".wiredrop-";
-      for (auto c : rand)
-        tmp += to_string(c) + "-";
-      auto stage = p / (tmp + ".part");
+      // Neither the staging nor the published directory name comes from
+      // the network. Only a fresh directory can enter the selected destination.
       Stage temp;
-      temp.create(stage, dest);
+      temp.create(p / (".wiredrop-" + generateCode() + ".part"), dest);
+      j.inbox = "WireDrop-" + generateCode().substr(0, 20);
+      InboxDirectory wrapper;
+      wrapper.child(temp, j.inbox);
       ack();
       j.say("Receiving");
       j.active = true;
-      auto name = fs::u8path(node(stage));
+      check(node(wrapper), "Missing root item");
       j.active = false;
       check(j.total == j.count, "Incomplete transfer");
       j.poll();
       if (j.verifyDisk)
         verifySaved(Clock::now() - chrono::seconds(4));
-      auto from = stage / name, to = p / name;
+      reviewDownload();
+      j.poll();
 #ifdef _WIN32
+      auto from = wrapper.path, to = p / j.inbox;
       check(MoveFileW(from.c_str(), to.c_str()),
             "Cannot save. Check for an existing name.");
 #else
-      check(!renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(),
+      check(!renameat2(temp.fd, j.inbox.c_str(), dest.leaf->h, j.inbox.c_str(),
                        RENAME_NOREPLACE),
             "Cannot save. Check for an existing name.");
 #endif
@@ -814,46 +846,12 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
       snapshot.loadMany(j, p);
       if (j.expiry)
         j.expires = Clock::now() + chrono::minutes(j.expiry);
-      check(!listen(s.fd, 8));
+      check(!listen(s.fd, 32));
       j.say("Sharing on " + net.label() + "   |   Waiting for receiver...");
-      while (true) {
-        j.waitIO(s.fd, false, true);
-        sockaddr_in remote{};
-        socklen_t len = sizeof remote;
-        auto incoming = accept(s.fd, (sockaddr *)&remote, &len);
-        if (incoming == INVALID_SOCKET) {
-          j.poll();
-          this_thread::sleep_for(chrono::milliseconds(100));
-          continue;
-        }
-        Sock client(incoming);
-        if (!net.allows(ntohl(remote.sin_addr.s_addr)))
-          continue;
-        client.setup();
-        Transfer session(j, client.fd, true);
-        session.reopen = [&](Clock::time_point until) {
-          for (;;) {
-            j.waitIO(s.fd, false, true, until);
-            sockaddr_in peer{};
-            socklen_t size = sizeof peer;
-            auto c = make_unique<Sock>(accept(s.fd, (sockaddr *)&peer, &size));
-            if (!net.allows(ntohl(peer.sin_addr.s_addr)))
-              continue;
-            c->setup();
-            return c;
-          }
-        };
-        try {
-          session.run(p, pass, &snapshot);
-        } catch (const runtime_error &) {
-          if (session.authenticated || j.stop)
-            throw;
-          j.say("Connection rejected. Still sharing on " + net.label());
-          this_thread::sleep_for(chrono::milliseconds(200));
-          continue;
-        }
-        break;
-      }
+      Transfer session(j, INVALID_SOCKET, true);
+      session.listener = s.fd;
+      session.subnet = net;
+      session.run(p, pass, &snapshot);
     } else {
       Chain destination;
       p = destination.lock(p, true);

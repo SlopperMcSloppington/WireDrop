@@ -67,6 +67,7 @@ int main() {
     f << string(262144, char(i));
   f.close();
   Job a, b;
+  b.autoAccept = true;
   a.compress = true;
   a.limit = 4096;
   a.paths = {"batch/", "small"};
@@ -109,7 +110,8 @@ int main() {
        << endl;
   assert(a.success && b.success && a.reconnects == 1 && b.reconnects == 1 &&
          a.files == 3 && b.verified == a.total);
-  auto path = fs::directory_iterator("out")->path();
+  auto box = fs::path("out") / b.inbox;
+  auto path = fs::directory_iterator(box)->path();
   assert(fs::exists(path / "batch/empty"));
   for (string item : {"batch/big", "small"}) {
     Job x, y;
