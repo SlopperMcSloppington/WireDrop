@@ -58,6 +58,7 @@ void hashFile(Job &j, string path, string expected) {
     }
     unsigned char result[32];
     check(!mbedtls_sha256_finish(&ctx, result));
+    check(file.unchanged(), "File changed during verification. Please retry.");
     ostringstream out;
     for (auto c : result)
       out << hex << setw(2) << setfill('0') << int(c);
@@ -70,6 +71,5 @@ void hashFile(Job &j, string path, string expected) {
   } catch (const exception &e) {
     j.say(e.what());
   }
-  j.finished = Clock::now();
-  j.done = true;
+  j.finish();
 }

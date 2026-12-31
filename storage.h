@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <map>
 #ifdef _WIN32
 #include <sddl.h>
 #include <winternl.h>
@@ -14,6 +15,7 @@ struct Pinned {
   U size = 0;
 #ifdef _WIN32
   HANDLE h = INVALID_HANDLE_VALUE;
+  BY_HANDLE_FILE_INFORMATION st{};
   ~Pinned() {
     if (h != INVALID_HANDLE_VALUE)
       CloseHandle(h);
@@ -26,13 +28,22 @@ struct Pinned {
                     FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                     FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                     nullptr);
-    BY_HANDLE_FILE_INFORMATION st{};
+    if (h == INVALID_HANDLE_VALUE &&
+        GetLastError() == ERROR_TOO_MANY_OPEN_FILES)
+      throw runtime_error("Too many open files. Select fewer items.");
     check(h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_DISK &&
               GetFileInformationByHandle(h, &st) &&
               !(st.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
           "Cannot lock path. Links and busy files are unsupported.");
     dir = st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
     size = (U(st.nFileSizeHigh) << 32) | st.nFileSizeLow;
+  }
+  bool unchanged() const {
+    BY_HANDLE_FILE_INFORMATION now{};
+    return GetFileInformationByHandle(h, &now) &&
+           now.nFileSizeHigh == st.nFileSizeHigh &&
+           now.nFileSizeLow == st.nFileSizeLow &&
+           CompareFileTime(&now.ftLastWriteTime, &st.ftLastWriteTime) == 0;
   }
   void readBlock(unsigned char *b, size_t n) {
     DWORD got = 0;
@@ -46,9 +57,14 @@ struct Pinned {
       ::close(h);
   }
   struct stat st{};
+  static void checkLimit(int fd) {
+    if (fd < 0 && (errno == EMFILE || errno == ENFILE))
+      throw runtime_error("Too many open files. Select fewer items.");
+  }
   void open(fs::path p, bool ancestor = false) {
     h = ::open(p.c_str(), O_PATH | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC |
                               O_NOCTTY | (ancestor ? O_DIRECTORY : 0));
+    checkLimit(h);
     check(h >= 0 && !fstat(h, &st) &&
               (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)),
           "Cannot open path. Links and special files are unsupported.");
@@ -57,10 +73,20 @@ struct Pinned {
     location = fs::path("/proc/self/fd") / to_string(h);
     if (!dir) {
       int readable = ::open(location.c_str(), O_RDONLY | O_CLOEXEC);
+      checkLimit(readable);
       check(readable >= 0, "Cannot read selected file");
       ::close(h);
       h = readable;
     }
+  }
+  bool unchanged() const {
+    struct stat now{};
+    return !fstat(h, &now) && now.st_dev == st.st_dev &&
+           now.st_ino == st.st_ino && now.st_size == st.st_size &&
+           now.st_mtim.tv_sec == st.st_mtim.tv_sec &&
+           now.st_mtim.tv_nsec == st.st_mtim.tv_nsec &&
+           now.st_ctim.tv_sec == st.st_ctim.tv_sec &&
+           now.st_ctim.tv_nsec == st.st_ctim.tv_nsec;
   }
   void readBlock(unsigned char *b, size_t n) {
     while (n) {
@@ -77,9 +103,16 @@ struct Pinned {
   Pinned(const Pinned &) = delete;
 };
 struct Chain {
-  vector<unique_ptr<Pinned>> pins;
+  // Each cache lives only as long as its snapshot. On Linux, x is relative
+  // to a still-pinned parent via /proc/self/fd. Never resolve symlinks.
+  map<fs::path, unique_ptr<Pinned>> pins;
+  Pinned *leaf = nullptr;
   fs::path lock(fs::path path, bool destination) {
     auto p = fs::absolute(path).lexically_normal();
+    if (p != p.root_path() && p.filename().empty())
+      p = p.parent_path();
+    check(destination || !p.filename().empty(),
+          "Select a file or folder below the drive root");
     auto here = p.root_path();
 #ifdef _WIN32
     check(here.native().size() == 3 &&
@@ -94,10 +127,15 @@ struct Chain {
           "Select a drive supporting file permissions");
 #endif
     auto append = [&](const fs::path &x) {
-      pins.emplace_back(make_unique<Pinned>());
-      pins.back()->open(x, true);
-      check(pins.back()->dir, "Expected a folder");
-      here = pins.back()->location;
+      auto it = pins.find(x);
+      if (it == pins.end()) {
+        auto pin = make_unique<Pinned>();
+        pin->open(x, true);
+        check(pin->dir, "Expected a folder");
+        it = pins.emplace(x, move(pin)).first;
+      }
+      leaf = it->second.get();
+      here = leaf->location;
     };
     append(here);
     auto parent = destination ? p : p.parent_path();
@@ -111,7 +149,7 @@ struct Chain {
     }
 #ifndef _WIN32
     if (destination) {
-      auto &st = pins.back()->st;
+      auto &st = leaf->st;
       check(st.st_uid == geteuid() && !(st.st_mode & 0022),
             "Choose a folder you own without group or public write access.");
     }
@@ -172,7 +210,7 @@ struct Stage {
 #ifdef _WIN32
   Pinned guard;
 #endif
-  void create(fs::path p, Chain &parent) {
+  void create(fs::path p, [[maybe_unused]] Chain &parent) {
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR sd = nullptr;
     check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -185,7 +223,7 @@ struct Stage {
         USHORT(name.size() * sizeof(wchar_t));
     OBJECT_ATTRIBUTES attr{};
     InitializeObjectAttributes(&attr, &relative, OBJ_CASE_INSENSITIVE,
-                               parent.pins.back()->h, sd);
+                               parent.leaf->h, sd);
     IO_STATUS_BLOCK io{};
     HANDLE h = nullptr;
     auto rc = NtCreateFile(

@@ -50,7 +50,7 @@ struct DropWindow : Fl_Double_Window {
   }
 };
 struct App {
-  DropWindow win{716, 390, "WireDrop 1.1"};
+  DropWindow win{716, 390, "WireDrop 1.1.1"};
   Tray tray{win};
   Fl_Button sendTab{8, 8, 92, 27, "Send"}, recvTab{100, 8, 92, 27, "Receive"},
       verifyTab{192, 8, 92, 27, "Verify file"},
@@ -95,10 +95,20 @@ struct App {
     else
       w.hide();
   }
+  void clearVerification() {
+    result.value("");
+    info.label("Ready");
+    stats.label("");
+    bar.value(0);
+    bar.label("");
+    bar.redraw();
+  }
   void setPath(string p) {
     path.value(p.c_str());
     if (page == 1)
       space.copy_label(spaceText(p).c_str());
+    if (page == 2)
+      clearVerification();
   }
   void showSelection() {
     setPath(selection.empty() ? ""
@@ -170,13 +180,9 @@ struct App {
     pass.type(FL_SECRET_INPUT);
     reveal.label("Show key");
     expected.value("");
-    result.value("");
+    clearVerification();
     go.label(send ? "Start sharing" : receive ? "Download" : "Calculate");
     pause.deactivate();
-    bar.value(0);
-    bar.label("");
-    stats.label("");
-    info.label("Ready");
     footer.label(send ? "   A new key is generated when sharing starts. Expiry "
                         "applies while waiting."
                  : receive ? "   Select a private folder. Keep both apps open "
@@ -193,7 +199,6 @@ struct App {
       showSelection();
     } else if (paths.size() == 1) {
       setPath(paths.front());
-      result.value("");
     } else
       info.label("Select just one file or folder here.");
   }
@@ -256,7 +261,7 @@ struct App {
     if (w == &path && page == 1)
       space.copy_label(spaceText(path.value()).c_str());
     if (page == 2 && (w == &path || w == &expected))
-      result.value("");
+      clearVerification();
     if (w == &addr && page == 1) {
       istringstream data(addr.value());
       string ip, k;
@@ -314,7 +319,7 @@ struct App {
     }
     check(*path.value(), "Choose a path first");
     job = make_unique<Job>();
-    result.value("");
+    clearVerification();
     if (page == 2)
       worker = thread(hashFile, ref(*job), string(path.value()),
                       string(expected.value()));
@@ -334,9 +339,6 @@ struct App {
                       string(addr.value()), string(pass.value()),
                       string(path.value()));
     }
-    stats.label("");
-    bar.value(0);
-    bar.label("");
     go.label("Cancel");
     enable(false);
   }

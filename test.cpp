@@ -53,6 +53,60 @@ int main() {
     }
     printf("Pinned paths, link rejection and entry budget passed\n");
   }
+  {
+    Job many;
+    fs::create_directory("another");
+    many.paths.emplace_back("another/");
+    for (int i = 0; i < 350; ++i)
+      many.paths.push_back("limit/" + to_string(i));
+    Snapshot batch;
+    batch.loadMany(many, many.paths.front());
+    assert(batch.root.children.size() == 351 &&
+           batch.root.children.front()->name == "another");
+    Chain reference;
+    reference.lock("limit/0", false);
+    assert(batch.parents.pins.size() == reference.pins.size());
+    try {
+      reference.lock("/", false);
+      abort();
+    } catch (const runtime_error &) {
+    }
+    puts("Mixed selection and shared parent handles passed");
+  }
+  {
+    ofstream("growing") << "content";
+    Pinned file;
+    file.open("growing");
+    unsigned char bytes[7];
+    file.readBlock(bytes, sizeof bytes);
+    assert(file.unchanged());
+    ofstream("growing", ios::app) << "added";
+    assert(!file.unchanged());
+    fs::resize_file("growing", 1);
+    assert(!file.unchanged());
+    puts("Pinned file size change detected");
+  }
+  {
+    CompressionPolicy policy;
+    assert(policy.sample());
+    policy.record(1000, 1000);
+    assert(policy.sample());
+    policy.record(1000, 991);
+    for (int i = 0; i < 15; ++i)
+      assert(!policy.sample());
+    assert(policy.sample());
+    policy.record(1000, 990);
+    assert(policy.sample());
+    Job limited;
+    limited.limit = 1024;
+    Transfer tx(limited, INVALID_SOCKET, true);
+    auto begin = Clock::now();
+    tx.pace(262144);
+    assert(Clock::now() - begin >= chrono::milliseconds(250));
+    tx.pace(131072);
+    assert(Clock::now() - begin >= chrono::milliseconds(375));
+    puts("Adaptive compression and first/last block pacing passed");
+  }
   Net n{0xc0a80104, 0xffffff00};
   assert(n.allows(0xc0a80105) && !n.allows(0xc0a80205) &&
          !n.allows(0xc0a801ff) && !n.allows(0x08080808));

@@ -2,8 +2,58 @@
 // Linux socket-pair integration test, run from an empty temporary directory.
 #include "features.h"
 #include <cassert>
+
+// Exercise the actual verification frames without waiting for a slow disk.
+// Drop the first connection after two progress messages, then send a third
+// update and a final confirmation over the replacement socket.
+static void resumeDuringVerification() {
+  int first[2], next[2];
+  check(!socketpair(AF_UNIX, SOCK_STREAM, 0, first));
+  check(!socketpair(AF_UNIX, SOCK_STREAM, 0, next));
+  Job tx, rx;
+  tx.total = 300;
+  auto key = generateCode();
+  U seq[2]{};
+  auto peer = [&](int side, Job &job) {
+    Sock sock(first[side]);
+    check(!fcntl(sock.fd, F_SETFL, O_NONBLOCK));
+    Transfer session(job, sock.fd, side == 0);
+    session.secret = key;
+    session.start(key);
+    bool used = false;
+    session.reopen = [&](Clock::time_point) {
+      assert(!used);
+      used = true;
+      auto replacement = make_unique<Sock>(next[side]);
+      check(!fcntl(replacement->fd, F_SETFL, O_NONBLOCK));
+      return replacement;
+    };
+    if (!side) {
+      session.waitForSave();
+    } else {
+      session.reportProgress(100);
+      session.reportProgress(200);
+      while (tx.verified < 200)
+        this_thread::sleep_for(chrono::milliseconds(1));
+      shutdown(sock.fd, SHUT_RDWR);
+      session.reportProgress(300);
+      unsigned char saved = 1;
+      session.io(&saved, 1, false);
+    }
+    seq[side] = session.sequence;
+  };
+  thread sender(peer, 0, ref(tx)), receiver(peer, 1, ref(rx));
+  sender.join();
+  receiver.join();
+  assert(tx.verified == 300 && tx.verifyDisk && tx.reconnects == 1 &&
+         rx.reconnects == 1 && seq[0] == seq[1]);
+  cout << "Reconnected during disk verification, progress and counters match"
+       << endl;
+}
+
 int main() {
   signal(SIGPIPE, SIG_IGN);
+  resumeDuringVerification();
   int first[2], next[2];
   check(!socketpair(AF_UNIX, SOCK_STREAM, 0, first));
   check(!socketpair(AF_UNIX, SOCK_STREAM, 0, next));
@@ -19,7 +69,7 @@ int main() {
   Job a, b;
   a.compress = true;
   a.limit = 4096;
-  a.paths = {"batch", "small"};
+  a.paths = {"batch/", "small"};
   a.paused = true;
   string key = generateCode();
   auto work = [&](int side, Job &job) {

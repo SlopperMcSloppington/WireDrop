@@ -1,6 +1,19 @@
-# WireDrop 1.1
+# WireDrop 1.1.1
 
-Direct, one-download sharing over private IPv4 LANs. The FLTK desktop client and the headless CLI use the same C++17 transfer code. Use V1.1 on both computers. Earlier protocols are incompatible. GPL-3.0-only.
+Direct, one-download sharing over private IPv4 LANs. The FLTK desktop client and the headless CLI use the same C++17 transfer code. Install 1.1.1 on both computers for the verification and reconnect fixes. The 1.0 protocol is incompatible. GPL-3.0-only.
+
+## Test builds
+
+The [1.1.1 downloads](https://github.com/SlopperMcSloppington/WireDrop/tree/main/builds/v1.1.1) include a Windows x64 ZIP, an x86-64 glibc Linux tarball, an amd64 Debian package and SHA256SUMS. Each package includes the desktop app and CLI. Extract the portable archives before launching either program. The Linux binaries require glibc 2.38 or later.
+
+## Changes in 1.1.1
+
+- Reconnecting during a long disk check now keeps both computers' progress counters in sync.
+- WireDrop checks the open file for changes during hashing, sending and disk verification. Editing the file or expected digest clears the last result in the Verify tab.
+- Speed limits cover short transfers and the final block. Each side paces uncompressed bytes before exchanging block data.
+- Multiple selections reuse open parent folders. A trailing slash on a folder works in mixed batches.
+- The CLI restores terminal settings on cancellation, explains missing arguments and wakes as soon as a job finishes.
+- Optional compression skips 15 blocks after two attempts save less than 1%. It samples again and resumes normal compression when the data compresses well. Each new file starts fresh.
 
 ## Desktop
 
@@ -12,7 +25,7 @@ Direct, one-download sharing over private IPv4 LANs. The FLTK desktop client and
 
 The completion line shows files, uncompressed bytes, elapsed time, average speed and reconnects. Timings include pauses and verification. The **To tray** button uses the Windows notification area or a Linux XEmbed tray such as LXPanel. Click the tray icon to restore. Use normal minimise if no tray is available.
 
-**Verify file** calculates SHA-256 locally. Paste an optional expected digest to compare. No network is required.
+**Verify file** calculates SHA-256 locally. Paste an optional expected digest to compare. No network is required. If the file changes while being checked, wait for other programs to finish writing it and retry.
 
 ## CLI
 
@@ -47,4 +60,4 @@ Use a clean checkout as an unprivileged user. Install GCC with C++17, GNU Make, 
 - bash build.sh cli builds just the headless Linux client. Use this on older distributions to target the installed libc.
 - bash build.sh windows uses POSIX-thread MinGW-w64 x86_64 and FLTK's bundled zlib.
 
-Outputs appear in build-linux, build-cli or build-windows. Linux builds run both test programs in fresh temporary directories.
+Outputs appear in build-linux, build-cli or build-windows. Linux builds run both transfer test programs and CLI checks in fresh temporary directories. The CLI checks use GNU coreutils.

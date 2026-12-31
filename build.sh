@@ -38,4 +38,5 @@ else
      timeout 90 "$root/$name"
      if [[ $name == test ]]; then diff -r in out; fi)
   done
+  bash ../test-cli.sh "$PWD/wiredrop-cli"
 fi

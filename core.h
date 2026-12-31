@@ -20,25 +20,26 @@ using SOCKET = int;
 #define INVALID_SOCKET (-1)
 #endif
 #include <algorithm>
-#include <functional>
-#include <sstream>
-#include <iomanip>
-#include <set>
-#include <zlib.h>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iomanip>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/platform_util.h>
-#include <memory>
 #include <mbedtls/sha256.h>
 #include <mbedtls/ssl.h>
+#include <memory>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <vector>
+#include <zlib.h>
 using namespace std;
 namespace fs = std::filesystem;
 using U = uint64_t;
@@ -165,6 +166,19 @@ struct Job {
   atomic<bool> stop{false}, done{false};
   atomic<U> total{0}, count{0};
   mutex guard;
+  condition_variable completed;
+  void finish() {
+    {
+      lock_guard<mutex> l(guard);
+      finished = Clock::now();
+      done = true;
+    }
+    completed.notify_all();
+  }
+  void waitForCompletion(chrono::milliseconds interval) {
+    unique_lock<mutex> l(guard);
+    completed.wait_for(l, interval, [&] { return done.load(); });
+  }
   string status = "Ready";
   void say(string s) {
     lock_guard<mutex> l(guard);
@@ -410,16 +424,25 @@ struct TLS {
     }
   }
   Clock::time_point nextBlock{};
-  void flow(size_t n) {
-    if (j.limit) {
-      while (Clock::now() < nextBlock) {
-        j.poll();
-        this_thread::sleep_until(
-            min(nextBlock, Clock::now() + chrono::milliseconds(25)));
-      }
-      nextBlock = Clock::now() +
-                  chrono::microseconds(U(n) * 1000000 / (U(j.limit) * 1024));
+  void pace(size_t n) {
+    if (!j.limit)
+      return;
+    // Both peers know the uncompressed block size. Charge the current block
+    // before the pause exchange, so the slower limit wins, even on a short
+    // file.
+    auto now = Clock::now();
+    auto rate = U(j.limit) * 1024;
+    auto duration = chrono::nanoseconds((U(n) * 1000000000 + rate - 1) / rate);
+    if (nextBlock == Clock::time_point{})
+      nextBlock = now;
+    nextBlock = max(nextBlock, now - chrono::milliseconds(25)) + duration;
+    while ((now = Clock::now()) < nextBlock) {
+      j.poll();
+      this_thread::sleep_until(min(nextBlock, now + chrono::milliseconds(25)));
     }
+  }
+  void flow(size_t n) {
+    pace(n);
     bool wasPaused = false;
     for (;;) {
       unsigned char a = sender && j.paused, b = !sender && j.paused;
@@ -472,7 +495,10 @@ struct TLS {
     unsigned char msg[9] = {2};
     for (int i = 0; i < 8; ++i)
       msg[i + 1] = static_cast<unsigned char>(progress >> (8 * i));
-    io(msg, sizeof msg, false);
+    // waitForSave reads the tag and count separately. Each io() consumes
+    // one sequence number and one acknowledgement on both peers.
+    io(msg, 1, false);
+    io(msg + 1, sizeof msg - 1, false);
   }
   void ack() {
     char c = sender ? 0 : 1;
@@ -500,6 +526,25 @@ void safeName(string s) {
         err);
 }
 #include "storage.h"
+// Sample each file independently. Raw blocks already exist in the V1.1
+// protocol, so skipping a compression attempt needs no receiver changes.
+struct CompressionPolicy {
+  unsigned poor = 0, skip = 0;
+  bool sample() {
+    if (!skip)
+      return true;
+    --skip;
+    return false;
+  }
+  void record(size_t original, size_t encoded) {
+    if (encoded * 100 <= original * 99)
+      poor = 0;
+    else if (++poor >= 2) {
+      skip = 15;
+      poor = 1;
+    }
+  }
+};
 struct Transfer : TLS {
   using TLS::TLS;
   vector<unsigned char> buf = vector<unsigned char>(262144);
@@ -544,6 +589,8 @@ struct Transfer : TLS {
       }
       array<unsigned char, 32> actual{};
       check(!mbedtls_sha256_finish(&ctx, actual.data()));
+      check(file.unchanged(),
+            "Integrity failed: saved file changed while checking");
       check(actual == item.digest,
             "Integrity failed: saved file SHA-256 mismatch");
     }
@@ -565,18 +612,20 @@ struct Transfer : TLS {
       ~Cleanup() { mbedtls_sha256_free(c); }
     } cleanup{&ctx};
     check(!mbedtls_sha256_starts(&ctx, 0));
+    CompressionPolicy compression;
     while (n) {
       size_t k = min<U>(n, buf.size());
       if (sender)
         src->readBlock(buf.data(), k);
       flow(k);
       U length = 0;
-      if (sender && j.compress) {
+      if (sender && j.compress && compression.sample()) {
         uLongf out = packed.size();
         if (compress2(packed.data(), &out, buf.data(), k, Z_BEST_SPEED) ==
                 Z_OK &&
             out < k)
           length = out;
+        compression.record(k, length ? length : k);
       }
       length = number(length);
       check(length < k, "Invalid block size");
@@ -597,7 +646,9 @@ struct Transfer : TLS {
       j.count += k;
       n -= k;
     }
-    if (!sender)
+    if (sender)
+      check(src->unchanged(), "Source changed while sharing. Please retry.");
+    else
       f.close();
     check(!f.fail(), "File close failed");
     unsigned char digest[32], peer[32];
@@ -735,9 +786,7 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
              string path) {
   try {
     check(validCode(pass) && !path.empty(), "Enter a valid share key and path");
-    fs::path p = fs::absolute(fs::u8path(path)).lexically_normal();
-    if (p.filename().empty())
-      p = p.parent_path();
+    auto p = fs::u8path(path);
     bool found = false;
     for (auto n : networks())
       if (n.ip == net.ip && n.mask == net.mask)
@@ -847,6 +896,5 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
   } catch (const exception &e) {
     j.say(e.what());
   }
-  j.finished = Clock::now();
-  j.done = true;
+  j.finish();
 }
