@@ -72,11 +72,36 @@ int main() {
     f << string(262144, char(i));
   f.close();
   auto code = generateCode();
+  // A valid stream digest must not mask later disk changes.
+  {
+    Job job;
+    job.total = 3;
+    Transfer receiver(job, INVALID_SOCKET, false);
+    ofstream("staged", ios::binary) << "abc";
+    receiver.pending.push_back({"staged", 3, {}});
+    check(!mbedtls_sha256(reinterpret_cast<const unsigned char *>("abc"), 3,
+                          receiver.pending.front().digest.data(), 0));
+    receiver.verifySaved(Clock::now());
+    assert(job.verified == 3);
+    for (auto changed : {"abd", "ab", "abcd"}) {
+      ofstream("staged", ios::binary) << changed;
+      try {
+        receiver.verifySaved(Clock::now());
+        abort();
+      } catch (const runtime_error &err) {
+        assert(string(err.what()).find("Integrity failed") == 0);
+      }
+    }
+    fs::remove("staged");
+    puts("Read-back detects changed, truncated and extended files");
+  }
   assert(validCode(code) && !validCode("password"));
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 5; i++) {
     int sv[2];
     check(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
     Job a, b;
+    b.verifyDisk = i != 4;
+    if (i == 4) fs::rename("out/tree","verified-tree");
     thread t([&] {
       Sock sock(sv[0]);
       try {
@@ -109,6 +134,8 @@ int main() {
     printf("%s | %s\n", a.status.c_str(), b.status.c_str());
     fflush(stdout);
     assert((i == 2) == (b.status == "Saved and verified."));
+    if (i == 2) assert(b.verified == b.total && b.verifying && a.verifying);
+    if (i == 4) assert(!b.verifying && b.status.find("Saved. Stream verified") == 0);
     if (i < 2)
       assert(fs::is_empty("out"));
   }

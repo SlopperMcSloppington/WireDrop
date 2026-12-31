@@ -19,6 +19,7 @@ using SOCKET = int;
 #define INVALID_SOCKET (-1)
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -129,6 +130,9 @@ bool again() {
 #endif
 }
 struct Job {
+  bool verifyDisk = true;
+  atomic<bool> verifying{false};
+  atomic<U> verified{0};
   atomic<bool> stop{false}, done{false};
   atomic<U> total{0}, count{0};
   mutex guard;
@@ -244,7 +248,7 @@ struct TLS {
     static const int suites[] = {
         MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, 0};
     mbedtls_ssl_conf_ciphersuites(&conf, suites);
-    const unsigned char id[] = "WireDrop-v1.0.1";
+    const unsigned char id[] = "WireDrop-v1.0.2";
     check(!mbedtls_ssl_conf_psk(&conf, (const unsigned char *)pw.data(),
                                 pw.size(), id, sizeof id - 1));
     check(!mbedtls_ssl_setup(&ssl, &conf));
@@ -282,6 +286,33 @@ struct TLS {
       x = x * 256 + b[i];
     return x;
   }
+  // Only the final acknowledgement can be preceded by read-back progress.
+  void waitForSave() {
+    U last = 0;
+    for (;;) {
+      unsigned char kind = 0;
+      io(&kind, 1, false);
+      if (kind == 1)
+        return;
+      check(kind == 2, "Invalid verification response");
+      unsigned char bytes[8];
+      io(bytes, sizeof bytes, false);
+      U progress = 0;
+      for (int i = 7; i >= 0; --i)
+        progress = (progress << 8) | bytes[i];
+      check(progress > last && progress <= j.total, "Invalid verification progress");
+      last = progress;
+      j.verified = progress;
+      j.verifying = true;
+      j.say("Receiver is verifying saved files...");
+    }
+  }
+  void reportProgress(U progress) {
+    unsigned char msg[9] = {2};
+    for (int i = 0; i < 8; ++i)
+      msg[i+1] = static_cast<unsigned char>(progress >> (8*i));
+    io(msg, sizeof msg, false);
+  }
   void ack() {
     char c = sender ? 0 : 1;
     io(&c, 1, false);
@@ -312,8 +343,52 @@ struct Transfer : TLS {
   using TLS::TLS;
   vector<unsigned char> buf = vector<unsigned char>(262144);
   U entries = 0;
+  struct Pending {
+    fs::path path;
+    U size;
+    array<unsigned char,32> digest;
+  };
+  vector<Pending> pending;
+
+  void verifySaved(Clock::time_point last) {
+    j.say("Checking saved files against sender SHA-256...");
+    j.verifying = true;
+    U checked = 0;
+    for (const auto &item : pending) {
+      j.poll();
+      Pinned file;
+      file.open(item.path);
+      check(!file.dir && file.size == item.size, "Integrity failed: saved file size changed");
+      mbedtls_sha256_context ctx;
+      mbedtls_sha256_init(&ctx);
+      struct Release {
+        mbedtls_sha256_context *ctx;
+        ~Release() { mbedtls_sha256_free(ctx); }
+      } release{&ctx};
+      check(!mbedtls_sha256_starts(&ctx, 0));
+      for (U left = item.size; left;) {
+        j.poll();
+        size_t k = min<U>(left, buf.size());
+        file.readBlock(buf.data(), k);
+        check(!mbedtls_sha256_update(&ctx, buf.data(), k));
+        left -= k;
+        checked += k;
+        j.verified = checked;
+        if (Clock::now() - last >= chrono::seconds(4)) {
+          reportProgress(checked);
+          last = Clock::now();
+        }
+      }
+      array<unsigned char,32> actual{};
+      check(!mbedtls_sha256_finish(&ctx, actual.data()));
+      check(actual == item.digest, "Integrity failed: saved file SHA-256 mismatch");
+    }
+    check(checked == j.total, "Incomplete read-back");
+    j.poll();
+  }
   void stream(fs::path p, U n, Pinned *src = nullptr) {
     check(n <= j.total - j.count, "Source size changed");
+    const U size = n;
     ofstream f;
     if (!sender) {
       f.open(p, ios::binary | ios::out);
@@ -345,6 +420,10 @@ struct Transfer : TLS {
     copy_n(digest, 32, peer);
     io(peer, 32);
     check(equal(peer, peer + 32, digest), "Checksum mismatch");
+    if (!sender && j.verifyDisk) {
+      pending.push_back({p, size, {}});
+      copy_n(peer, 32, pending.back().digest.begin());
+    }
   }
   void sendTree(Source &src) {
     j.poll();
@@ -404,7 +483,7 @@ struct Transfer : TLS {
       sendTree(snapshot->root);
       check(j.count == j.total, "Source changed");
       j.say("Waiting for verification...");
-      ack();
+      waitForSave();
     } else {
       U needed = j.total + maxEntries * 8192;
 #ifndef _WIN32
@@ -427,6 +506,8 @@ struct Transfer : TLS {
       auto name = fs::u8path(node(stage));
       check(j.total == j.count, "Incomplete transfer");
       j.poll();
+      if (j.verifyDisk)
+        verifySaved(Clock::now() - chrono::seconds(4));
       auto from = stage / name, to = p / name;
 #ifdef _WIN32
       check(MoveFileW(from.c_str(), to.c_str()),
@@ -439,12 +520,13 @@ struct Transfer : TLS {
       try {
         ack();
       } catch (...) {
-        j.say("Saved and verified. Sender did not get confirmation.");
+        j.say(j.verifyDisk ? "Saved and verified. Sender did not get confirmation."
+                           : "Saved. Disk check skipped. Sender did not get confirmation.");
         return;
       }
     }
     j.say(sender ? "Transfer complete. Sharing stopped."
-                 : "Saved and verified.");
+                 : j.verifyDisk ? "Saved and verified." : "Saved. Stream verified, disk check skipped.");
   }
 };
 void execute(Job &j, bool sender, Net net, string ip, string pass,

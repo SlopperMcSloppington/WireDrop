@@ -1,5 +1,6 @@
 #include "core.h"
 #include <FL/Fl.H>
+#include <FL/Fl_Check_Button.H>
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Choice.H>
@@ -27,7 +28,7 @@ static void button(int x, int y, int w, int h, Fl_Color c) {
 #include <FL/Fl_Secret_Input.H>
 #include <FL/fl_ask.H>
 struct App {
-  Fl_Double_Window win{700, 267, "WireDrop 1.0.1"};
+  Fl_Double_Window win{700, 267, "WireDrop 1.0.2"};
   Fl_Button sendTab{8, 8, 100, 27, "Send"}, recvTab{108, 8, 100, 27, "Receive"};
   Fl_Choice local{351, 9, 185, 25, "Local address "};
   Fl_Button copyIP{543, 9, 149, 25, "Copy address"};
@@ -43,6 +44,7 @@ struct App {
   Fl_Box line{8, 212, 684, 1}, info{8, 216, 684, 23, "Ready"},
       hint{8, 238, 684, 21,
            "Private LAN only    |    TCP 45454    |    One download per share"};
+  Fl_Check_Button verify{8, 237, 680, 24, "Verify file after transfer (SHA-256)"};
   vector<Net> nets = networks();
   bool sending = true;
   unique_ptr<Job> job;
@@ -53,6 +55,13 @@ struct App {
   void mode(bool send) {
     (sending ? src : dest) = path.value();
     sending = send;
+    if (send) {
+      hint.show();
+      verify.hide();
+    } else {
+      hint.hide();
+      verify.show();
+    }
     pass.value("");
     pass.readonly(send);
     pass.type(FL_SECRET_INPUT);
@@ -136,6 +145,7 @@ struct App {
       }
     }
     job = make_unique<Job>();
+    job->verifyDisk = verify.value() != 0;
     timing = false;
     bar.value(0);
     bar.label("");
@@ -166,7 +176,13 @@ struct App {
     auto status = job->readStatus();
     info.copy_label(status.c_str());
     U n = job->count, total = job->total;
-    if (n && total) {
+    if (job->verifying) {
+      double pct = total ? 100. * job->verified / total : 100.;
+      char label[64];
+      snprintf(label, sizeof label, "Verifying saved files   %.1f%%", pct);
+      bar.value(pct);
+      bar.copy_label(label);
+    } else if (n && total) {
       if (!timing) {
         begin = Clock::now();
         timing = true;
@@ -190,7 +206,7 @@ struct App {
       reveal.label("Show key");
       if (status.find("Saved") == 0 || status.find("Transfer complete") == 0) {
         bar.value(100);
-        bar.label("Verified");
+        bar.label(sending ? "Complete" : job->verifyDisk ? "Integrity verified" : "Stream verified");
       } else
         bar.label("Stopped");
       enable(true);
@@ -243,6 +259,7 @@ struct App {
     bar.selection_color(fl_rgb_color(180, 212, 242));
     bar.maximum(100);
     bar.value(0);
+    verify.value(1);
     mode(true);
     enable(true);
     win.show();
