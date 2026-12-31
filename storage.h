@@ -142,6 +142,26 @@ struct Source {
   }
 };
 struct Snapshot {
+  void loadMany(Job &j, fs::path first) {
+    if (j.paths.size() < 2) {
+      load(j, first);
+      return;
+    }
+    check(j.paths.size() < maxEntries, "Too many files");
+    root.name = "WireDrop-" + generateCode().substr(0, 10);
+    root.file.dir = true;
+    count = 1;
+    set<string> names;
+    for (auto &item : j.paths) {
+      auto path = parents.lock(fs::u8path(item), false);
+      string name = path.filename().u8string();
+      for (char &c : name)
+        c = tolower((unsigned char)c);
+      check(names.insert(name).second, "Two selected items have the same name");
+      root.children.emplace_back(make_unique<Source>());
+      root.children.back()->load(j, path, count, 1);
+    }
+  }
   Chain parents;
   Source root;
   U count = 0;

@@ -14,11 +14,17 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <netinet/tcp.h>
 using SOCKET = int;
 #define closesocket close
 #define INVALID_SOCKET (-1)
 #endif
 #include <algorithm>
+#include <functional>
+#include <sstream>
+#include <iomanip>
+#include <set>
+#include <zlib.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -112,6 +118,7 @@ struct Sock {
   ~Sock() { closesocket(fd); }
   void setup() {
     int ttl = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (char *)&ttl, sizeof ttl);
     check(!setsockopt(fd, IPPROTO_IP, IP_TTL, (char *)&ttl, sizeof ttl));
 #ifdef _WIN32
     u_long x = 1;
@@ -130,6 +137,28 @@ bool again() {
 #endif
 }
 struct Job {
+  string digest;
+  vector<string> paths;
+  bool compress = false, success = false;
+  unsigned limit = 0, expiry = 30;
+  atomic<bool> paused{false}, active{false}, connected{false};
+  atomic<unsigned> reconnects{0}, files{0};
+  Clock::time_point started = Clock::now(), finished{};
+  Clock::time_point expires = Clock::time_point::max();
+  string summary() {
+    auto elapsed =
+        chrono::duration<double>(
+            (finished == Clock::time_point{} ? Clock::now() : finished) -
+            started)
+            .count();
+    ostringstream out;
+    out << files << (files == 1 ? " file  |  " : " files  |  ") << count
+        << " bytes  |  " << fixed << setprecision(2) << elapsed << " s  |  "
+        << (double(count) / 1048576 / max(.001, elapsed)) << " MiB/s  |  "
+        << reconnects << " reconnects";
+    return out.str();
+  }
+
   bool verifyDisk = true;
   atomic<bool> verifying{false};
   atomic<U> verified{0};
@@ -145,7 +174,10 @@ struct Job {
     lock_guard<mutex> l(guard);
     return status;
   }
-  void poll() { check(!stop, "Cancelled"); }
+  void poll() {
+    check(!stop, "Cancelled");
+    check(Clock::now() < expires, "Share expired");
+  }
   void waitIO(SOCKET fd, bool output, bool forever = false,
               Clock::time_point until = Clock::time_point::max()) {
     for (int i = 0; forever || i < 300; i++) {
@@ -189,7 +221,7 @@ bool validCode(const string &s) {
 }
 struct TLS {
   Clock::time_point deadline = Clock::time_point::max();
-  bool authenticated = false;
+  bool authenticated = false, transportValid = true;
   void within() {
     j.poll();
     check(Clock::now() < deadline, "Connection timed out");
@@ -208,7 +240,11 @@ struct TLS {
     mbedtls_entropy_init(&entropy);
     mbedtls_ctr_drbg_init(&rng);
   }
+  bool peerClosed = false;
   ~TLS() {
+    if (authenticated && transportValid && !peerClosed &&
+        std::uncaught_exceptions())
+      mbedtls_ssl_close_notify(&ssl);
     mbedtls_ssl_free(&ssl);
     mbedtls_ssl_config_free(&conf);
     mbedtls_ctr_drbg_free(&rng);
@@ -229,6 +265,10 @@ struct TLS {
       j.waitIO(fd, r == MBEDTLS_ERR_SSL_WANT_WRITE, false, deadline);
       return -1;
     }
+    if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+      peerClosed = true;
+      throw runtime_error("Peer stopped the transfer");
+    }
     check(r >= 0, msg);
     return r;
   }
@@ -248,7 +288,7 @@ struct TLS {
     static const int suites[] = {
         MBEDTLS_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, 0};
     mbedtls_ssl_conf_ciphersuites(&conf, suites);
-    const unsigned char id[] = "WireDrop-v1.0.2";
+    const unsigned char id[] = "WireDrop-v1.1";
     check(!mbedtls_ssl_conf_psk(&conf, (const unsigned char *)pw.data(),
                                 pw.size(), id, sizeof id - 1));
     check(!mbedtls_ssl_setup(&ssl, &conf));
@@ -258,8 +298,13 @@ struct TLS {
     }
     within();
     authenticated = true;
+    if (!j.connected) {
+      j.started = Clock::now();
+      j.connected = true;
+    }
+    j.expires = Clock::time_point::max();
   }
-  void io(void *ptr, size_t n, bool forward = true) {
+  void raw(void *ptr, size_t n, bool forward = true) {
     deadline = Clock::now() + chrono::seconds(30);
     auto b = (unsigned char *)ptr;
     while (n) {
@@ -275,6 +320,119 @@ struct TLS {
       b += r;
       n -= r;
     }
+  }
+
+  // Reconnect inside a bounded frame. Retain the open file handles, hash
+  // states and current buffer. Only the receiver may be one frame ahead.
+  function<unique_ptr<Sock>(Clock::time_point)> reopen;
+  unique_ptr<Sock> replacement;
+  string secret;
+  U sequence = 0;
+  bool reconnect(bool writing) {
+    auto until = Clock::now() + chrono::seconds(120);
+    j.say("Connection interrupted. Reconnecting...");
+    while (Clock::now() < until) {
+      j.poll();
+      try {
+        transportValid = false;
+        peerClosed = false;
+        replacement.reset();
+        replacement = reopen(until);
+        fd = replacement->fd;
+        mbedtls_ssl_free(&ssl);
+        mbedtls_ssl_config_free(&conf);
+        mbedtls_ctr_drbg_free(&rng);
+        mbedtls_ssl_init(&ssl);
+        mbedtls_ssl_config_init(&conf);
+        mbedtls_ctr_drbg_init(&rng);
+        start(secret);
+        transportValid = true;
+        unsigned char own[8], peer[8];
+        for (int i = 0; i < 8; i++)
+          own[i] = sequence >> (i * 8);
+        if (sender) {
+          raw(own, 8);
+          raw(peer, 8, false);
+        } else {
+          raw(peer, 8);
+          raw(own, 8, false);
+        }
+        U remote = 0;
+        for (int i = 7; i >= 0; i--)
+          remote = (remote << 8) | peer[i];
+        check(remote == sequence || (sequence > 0 && remote == sequence - 1) ||
+                  (writing && remote == sequence + 1),
+              "Invalid resume point");
+        j.reconnects++;
+        j.say(sender ? "Sending (resumed)" : "Receiving (resumed)");
+        return remote == sequence + 1;
+      } catch (const runtime_error &) {
+        j.poll();
+        j.say("Waiting for the other computer to reconnect...");
+        this_thread::sleep_for(chrono::milliseconds(350));
+      }
+    }
+    throw runtime_error("Reconnect window expired");
+  }
+  void io(void *ptr, size_t n, bool forward = true) {
+    bool writing = sender == forward;
+    for (;;) {
+      bool readComplete = false;
+      try {
+        raw(ptr, n, forward);
+        unsigned char confirmed = 1;
+        if (!writing) {
+          ++sequence;
+          readComplete = true;
+        }
+        raw(&confirmed, 1, !forward);
+        check(confirmed == 1);
+        if (writing)
+          ++sequence;
+        return;
+      } catch (const runtime_error &) {
+        if (!reopen || j.stop || peerClosed)
+          throw;
+        // Close the old transport before asking the peer to resume.
+#ifdef _WIN32
+        shutdown(fd, SD_BOTH);
+#else
+        shutdown(fd, SHUT_RDWR);
+#endif
+        bool ahead = reconnect(writing);
+        if (readComplete)
+          return;
+        if (ahead) {
+          ++sequence;
+          return;
+        }
+      }
+    }
+  }
+  Clock::time_point nextBlock{};
+  void flow(size_t n) {
+    if (j.limit) {
+      while (Clock::now() < nextBlock) {
+        j.poll();
+        this_thread::sleep_until(
+            min(nextBlock, Clock::now() + chrono::milliseconds(25)));
+      }
+      nextBlock = Clock::now() +
+                  chrono::microseconds(U(n) * 1000000 / (U(j.limit) * 1024));
+    }
+    bool wasPaused = false;
+    for (;;) {
+      unsigned char a = sender && j.paused, b = !sender && j.paused;
+      io(&a, 1);
+      io(&b, 1, false);
+      if (!a && !b)
+        break;
+      wasPaused = true;
+      j.say(j.paused ? "Paused" : "Paused by peer");
+      this_thread::sleep_for(chrono::milliseconds(200));
+    }
+    if (wasPaused)
+      j.say(sender ? "Sending" : "Receiving");
   }
   U number(U x) {
     unsigned char b[8];
@@ -292,15 +450,18 @@ struct TLS {
     for (;;) {
       unsigned char kind = 0;
       io(&kind, 1, false);
-      if (kind == 1)
+      if (kind == 1 || kind == 3) {
+        j.verifyDisk = kind == 1;
         return;
+      }
       check(kind == 2, "Invalid verification response");
       unsigned char bytes[8];
       io(bytes, sizeof bytes, false);
       U progress = 0;
       for (int i = 7; i >= 0; --i)
         progress = (progress << 8) | bytes[i];
-      check(progress > last && progress <= j.total, "Invalid verification progress");
+      check(progress > last && progress <= j.total,
+            "Invalid verification progress");
       last = progress;
       j.verified = progress;
       j.verifying = true;
@@ -310,7 +471,7 @@ struct TLS {
   void reportProgress(U progress) {
     unsigned char msg[9] = {2};
     for (int i = 0; i < 8; ++i)
-      msg[i+1] = static_cast<unsigned char>(progress >> (8*i));
+      msg[i + 1] = static_cast<unsigned char>(progress >> (8 * i));
     io(msg, sizeof msg, false);
   }
   void ack() {
@@ -343,10 +504,11 @@ struct Transfer : TLS {
   using TLS::TLS;
   vector<unsigned char> buf = vector<unsigned char>(262144);
   U entries = 0;
+  vector<unsigned char> packed = vector<unsigned char>(compressBound(262144));
   struct Pending {
     fs::path path;
     U size;
-    array<unsigned char,32> digest;
+    array<unsigned char, 32> digest;
   };
   vector<Pending> pending;
 
@@ -358,7 +520,8 @@ struct Transfer : TLS {
       j.poll();
       Pinned file;
       file.open(item.path);
-      check(!file.dir && file.size == item.size, "Integrity failed: saved file size changed");
+      check(!file.dir && file.size == item.size,
+            "Integrity failed: saved file size changed");
       mbedtls_sha256_context ctx;
       mbedtls_sha256_init(&ctx);
       struct Release {
@@ -379,9 +542,10 @@ struct Transfer : TLS {
           last = Clock::now();
         }
       }
-      array<unsigned char,32> actual{};
+      array<unsigned char, 32> actual{};
       check(!mbedtls_sha256_finish(&ctx, actual.data()));
-      check(actual == item.digest, "Integrity failed: saved file SHA-256 mismatch");
+      check(actual == item.digest,
+            "Integrity failed: saved file SHA-256 mismatch");
     }
     check(checked == j.total, "Incomplete read-back");
     j.poll();
@@ -405,7 +569,28 @@ struct Transfer : TLS {
       size_t k = min<U>(n, buf.size());
       if (sender)
         src->readBlock(buf.data(), k);
-      io(buf.data(), k);
+      flow(k);
+      U length = 0;
+      if (sender && j.compress) {
+        uLongf out = packed.size();
+        if (compress2(packed.data(), &out, buf.data(), k, Z_BEST_SPEED) ==
+                Z_OK &&
+            out < k)
+          length = out;
+      }
+      length = number(length);
+      check(length < k, "Invalid block size");
+      if (!length)
+        io(buf.data(), k);
+      else {
+        io(packed.data(), length);
+        if (!sender) {
+          uLongf out = k;
+          check(uncompress(buf.data(), &out, packed.data(), length) == Z_OK &&
+                    out == k,
+                "Invalid compressed block");
+        }
+      }
       if (!sender)
         check(bool(f.write((char *)buf.data(), k)), "Disk write failed");
       check(!mbedtls_sha256_update(&ctx, buf.data(), k));
@@ -420,6 +605,7 @@ struct Transfer : TLS {
     copy_n(digest, 32, peer);
     io(peer, 32);
     check(equal(peer, peer + 32, digest), "Checksum mismatch");
+    ++j.files;
     if (!sender && j.verifyDisk) {
       pending.push_back({p, size, {}});
       copy_n(peer, 32, pending.back().digest.begin());
@@ -473,6 +659,7 @@ struct Transfer : TLS {
     Chain &dest = pinned ? *pinned : local;
     if (!sender && !pinned)
       p = dest.lock(p, true);
+    secret = password;
     start(password);
     j.total = number(j.total);
     check(j.total <= INT64_MAX);
@@ -480,7 +667,9 @@ struct Transfer : TLS {
       ack();
       j.say("Sending");
       check(snapshot != nullptr);
+      j.active = true;
       sendTree(snapshot->root);
+      j.active = false;
       check(j.count == j.total, "Source changed");
       j.say("Waiting for verification...");
       waitForSave();
@@ -503,7 +692,9 @@ struct Transfer : TLS {
       temp.create(stage, dest);
       ack();
       j.say("Receiving");
+      j.active = true;
       auto name = fs::u8path(node(stage));
+      j.active = false;
       check(j.total == j.count, "Incomplete transfer");
       j.poll();
       if (j.verifyDisk)
@@ -517,16 +708,27 @@ struct Transfer : TLS {
                        RENAME_NOREPLACE),
             "Cannot save. Check for an existing name.");
 #endif
+      j.success = true;
+      reopen = {};
       try {
-        ack();
+        unsigned char result = j.verifyDisk ? 1 : 3;
+        io(&result, 1, false);
       } catch (...) {
-        j.say(j.verifyDisk ? "Saved and verified. Sender did not get confirmation."
-                           : "Saved. Disk check skipped. Sender did not get confirmation.");
+        j.say(j.verifyDisk
+                  ? "Saved and verified. Sender did not get confirmation."
+                  : "Saved. Disk check skipped. Sender did not get "
+                    "confirmation.");
         return;
       }
     }
-    j.say(sender ? "Transfer complete. Sharing stopped."
-                 : j.verifyDisk ? "Saved and verified." : "Saved. Stream verified, disk check skipped.");
+    j.success = true;
+    j.say(
+        sender
+            ? (j.verifyDisk
+                   ? "Transfer complete. Receiver verified saved files."
+                   : "Transfer complete. Stream verified, disk check skipped.")
+        : j.verifyDisk ? "Saved and verified."
+                       : "Saved. Stream verified, disk check skipped.");
   }
 };
 void execute(Job &j, bool sender, Net net, string ip, string pass,
@@ -560,7 +762,9 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
     if (sender) {
       j.say("Checking selection...");
       Snapshot snapshot;
-      snapshot.load(j, p);
+      snapshot.loadMany(j, p);
+      if (j.expiry)
+        j.expires = Clock::now() + chrono::minutes(j.expiry);
       check(!listen(s.fd, 8));
       j.say("Sharing on " + net.label() + "   |   Waiting for receiver...");
       while (true) {
@@ -578,6 +782,18 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
           continue;
         client.setup();
         Transfer session(j, client.fd, true);
+        session.reopen = [&](Clock::time_point until) {
+          for (;;) {
+            j.waitIO(s.fd, false, true, until);
+            sockaddr_in peer{};
+            socklen_t size = sizeof peer;
+            auto c = make_unique<Sock>(accept(s.fd, (sockaddr *)&peer, &size));
+            if (!net.allows(ntohl(peer.sin_addr.s_addr)))
+              continue;
+            c->setup();
+            return c;
+          }
+        };
         try {
           session.run(p, pass, &snapshot);
         } catch (const runtime_error &) {
@@ -605,12 +821,32 @@ void execute(Job &j, bool sender, Net net, string ip, string pass,
         check(!getsockopt(s.fd, SOL_SOCKET, SO_ERROR, (char *)&e, &len) && !e,
               "Cannot connect. Check sender and firewall.");
       }
-      Transfer(j, s.fd, false).run(p, pass, nullptr, &destination);
+      Transfer session(j, s.fd, false);
+      session.reopen = [&](Clock::time_point until) {
+        auto c = make_unique<Sock>(socket(AF_INET, SOCK_STREAM, 0));
+        c->setup();
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(net.ip);
+        check(!::bind(c->fd, (sockaddr *)&local, sizeof local));
+        if (connect(c->fd, (sockaddr *)&addr, sizeof addr)) {
+          check(again());
+          j.waitIO(c->fd, true, false,
+                   min(until, Clock::now() + chrono::seconds(4)));
+          int e = 0;
+          socklen_t len = sizeof e;
+          check(!getsockopt(c->fd, SOL_SOCKET, SO_ERROR, (char *)&e, &len) &&
+                !e);
+        }
+        return c;
+      };
+      session.run(p, pass, nullptr, &destination);
     }
   } catch (const fs::filesystem_error &) {
     j.say("Filesystem error. Check path, permissions and available space.");
   } catch (const exception &e) {
     j.say(e.what());
   }
+  j.finished = Clock::now();
   j.done = true;
 }

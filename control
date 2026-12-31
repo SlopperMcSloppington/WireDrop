@@ -1,8 +1,8 @@
 Package: wiredrop
-Version: 1.0.2
+Version: 1.1.0
 Architecture: amd64
 Maintainer: WireDrop Project <wiredrop@example.invalid>
-Depends: libc6 (>= 2.38), libx11-6, libxft2, libxinerama1, libxrender1, libxcursor1, libxext6, libfontconfig1, libxfixes3
+Depends: libc6 (>= 2.38), libx11-6, libxft2, libxinerama1, libxrender1, libxcursor1, libxext6, libfontconfig1, libxfixes3, zlib1g
 Section: net
 Priority: optional
-Description: Password-protected LAN file and folder transfer
+Description: Encrypted LAN transfers with desktop and command-line clients

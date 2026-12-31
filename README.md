@@ -1,52 +1,50 @@
-# WireDrop 1.0.2
-Direct, one-download file and folder sharing over a private IPv4 LAN. GPL-3.0-only.
-The interface adapts Wireline 0.2.1. This is a test build. Use copies of non-sensitive files first.
+# WireDrop 1.1
 
-## Using it
-On both PCs select the local address for the same private network. Reopen after network changes.
-On Send choose one file or one folder and click Start sharing. Click Show key to view and copy the generated 32-character share key.
-Share the displayed IPv4 address and key privately. Anyone on that subnet with the key can download.
-On Receive enter the sender's IP and key, select an existing destination folder and click Download.
-TCP port 45454 is fixed. If needed allow incoming traffic on the sender for your private network only.
-Do not forward the port. A rejected handshake leaves the share open. Cancel to revoke a key.
-A matching destination name is refused. Keep the source unchanged until completion.
+Direct, one-download sharing over private IPv4 LANs. The FLTK desktop client and the headless CLI use the same C++17 transfer code. Use V1.1 on both computers. Earlier protocols are incompatible. GPL-3.0-only.
 
-## Behaviour and limits
-Private IPv4 only (10/8, 172.16/12 and 192.168/16), same interface subnet at both ends, outgoing TTL 1.
-Bridged VPNs and virtual adapters can appear local. Avoid untrusted networks and network shares.
-TLS 1.2 ECDHE-PSK with ChaCha20-Poly1305 and a new 128-bit random share key encoded as lowercase hex for each share.
-Both peers require version 1.0.2. Keep the key private. No accounts or history.
-A 256 KiB application buffer streams data to a new .wiredrop-*.part directory inside the destination.
-Streaming SHA-256 verification is mandatory. Cancellation removes staging data when possible.
-A crash may leave a partial directory. Check it before deleting. No resume. Allow extra disk space for metadata.
-No symlinks, junctions or special files. Portable names only, maximum 64 levels and 512 entries including the root.
-Old Windows path lengths and filesystem limits such as FAT32 still apply. File permissions and dates are not copied.
+## Desktop
 
-## Build on Linux
-Use GCC with C++17, GNU Make, tar, gzip and bzip2. For Linux install FLTK 1.3 development files
-and X11 development libraries, then run bash build.sh linux. The Linux tests use a temporary directory.
-For Windows use POSIX-thread MinGW-w64 x86_64 and bash build.sh windows.
-Run as a regular user in a clean checkout. Outputs are in build-linux or build-windows. The supplied Linux executable uses Debian 13 FLTK 1.3.11,
-X11 or XWayland and glibc 2.38+. Windows x64 targets Windows 7 SP1 and newer. No XP support.
-The vendor archives contain FLTK 1.3.11 and Mbed TLS 3.6.7 sources and licence notices.
+1. Pick the correct LAN interface. On **Send**, choose files with Ctrl or Shift, select a folder, or drop files or folders onto the window. Multiple items arrive in one new WireDrop folder. Choose items with distinct names.
+2. Optionally enable fast compression for repetitive data. Set the speed limit in KiB/s on either end (0 for unlimited, otherwise 16 to 1048576). The sender can set a waiting period in minutes (default 30, maximum 10080, 0 disables expiry). Once authenticated, a transfer can finish after expiry.
+3. Click **Start sharing**. Privately send the recipient the IP and key. **Copy IP and key** puts both on the clipboard. Clipboard managers may retain the key. Cancel to revoke a pending share.
+4. On **Receive**, paste both into Sender IP, or enter the IP and key separately. Choose an existing private folder and click **Download**. A conflicting destination name is refused.
+5. **Pause** takes effect at a block boundary. Keep both programs running. A dropped connection triggers automatic retries for about two minutes after detection. Keep the same addresses. The key, open files and progress stay in memory. Quitting, cancelling or rebooting ends the session. There is no persistent resume database.
 
-## Security changes in 1.0.1
-The sender keeps a fixed list of open source handles. File contents can still change on Linux.
-Stop sharing before editing source files. Linux requires procfs and a destination you own
-without group or other write permissions. Windows requires a fixed local drive supporting ACLs.
-Avoid shared writable paths. Receiving uses a private staging folder and requires 4 MiB of headroom.
-A handshake has an eight-second deadline. Each bounded transfer operation has a 30-second deadline.
-One connection is served at a time. Repeated connection attempts can still delay a transfer.
+The completion line shows files, uncompressed bytes, elapsed time, average speed and reconnects. Timings include pauses and verification. The **To tray** button uses the Windows notification area or a Linux XEmbed tray such as LXPanel. Click the tray icon to restore. Use normal minimise if no tray is available.
 
-## Saved-file verification in 1.0.2
+**Verify file** calculates SHA-256 locally. Paste an optional expected digest to compare. No network is required.
 
-On Receive, **Verify file after transfer (SHA-256)** is checked by default.
-After closing the output files, WireDrop reopens every staged file, checks its
-length and compares its SHA-256 with the sender's digest. The progress bar
-switches to verification. Only after all checks pass does WireDrop move the
-download into place and confirm success. A mismatch cancels the entire transfer.
-Unchecking the option skips the extra read and keeps the streaming check.
+## CLI
 
-The OS may serve reads from cache. This verifies what the filesystem returns
-at that moment and cannot guarantee durability after power loss. Both peers
-must run 1.0.2 because the receiver sends progress during long checks.
+Extract the archive first. Use wiredrop-cli.exe on Windows or ./wiredrop-cli on Linux. No display server is required by the CLI.
+
+```sh
+./wiredrop-cli --list
+./wiredrop-cli --send archive.7z
+./wiredrop-cli --send notes.txt photos --compress --expire 15 --limit 4096
+./wiredrop-cli --receive 192.168.1.50 --destination ~/Downloads
+./wiredrop-cli --verify archive.7z
+./wiredrop-cli --verify archive.7z EXPECTED_64_HEX_DIGEST
+```
+
+Use --bind LOCAL_IP for a specific adapter. Receive prompts for the key via standard input. Avoid passing it on a command line. Protect sender console output because it displays the share key. Use --no-verify on receive to skip the second disk read only. During an interactive transfer, type p then Enter to pause or resume, or q then Enter to cancel. Exit status 0 indicates success, 1 a failed operation or mismatch, 2 invalid setup or arguments.
+
+## Safety and limits
+
+Use a trusted LAN. Private IPv4 addresses in 10/8, 172.16/12 and 192.168/16 on the same subnet are accepted. Outgoing TTL is 1. Allow TCP 45454 on the sender's private network only. Do not forward it. A bridge or virtual network can appear local. One receiver at a time. A rejected handshake leaves the share open, but repeated attempts can delay a legitimate transfer.
+
+TLS 1.2 ECDHE-PSK with ChaCha20-Poly1305 uses a new 128-bit random key represented by 32 lowercase hex digits. Anyone with that key and LAN access can receive the files. Do not edit source files during transfer. Handles stay open but contents can still change. No symlinks, junctions or special files. Use portable names. The maximum depth is 64 and the total entry limit is 512 including the batch folder. OS file handle and path limits may be lower. Permissions and timestamps are not copied.
+
+Transfers use bounded 256 KiB blocks. Compression uses zlib when it reduces a block. Files stream into a private .wiredrop-*.part folder inside the destination. Allow at least 4 MiB extra and enough free file entries. Streaming SHA-256 is mandatory. By default WireDrop also reopens every saved file and compares size and SHA-256 with the sender before final rename. An OS cache may serve the read. This does not guarantee power-loss durability. Failure cancels the whole batch. Check for partial staging folders after a crash.
+
+Linux requires procfs and a destination you own without group or other write permission. For example, use mkdir -m 700 ~/WireDrop-Inbox. Windows requires a fixed local drive with persistent ACLs. Test with copies first. The Windows binaries target Windows 7 SP1 or newer x64 and need runtime testing.
+
+## Building
+
+Use a clean checkout as an unprivileged user. Install GCC with C++17, GNU Make, tar, gzip and bzip2. The vendor archives include FLTK 1.3.11 and Mbed TLS 3.6.7. Linux needs zlib development headers. The supplied Linux binaries target x86-64 glibc 2.38+ with zlib. The desktop app needs X11 or XWayland, standard X libraries and fontconfig.
+
+- bash build.sh linux builds both clients with FLTK 1.3 development files and X11 development libraries.
+- bash build.sh cli builds just the headless Linux client. Use this on older distributions to target the installed libc.
+- bash build.sh windows uses POSIX-thread MinGW-w64 x86_64 and FLTK's bundled zlib.
+
+Outputs appear in build-linux, build-cli or build-windows. Linux builds run both test programs in fresh temporary directories.
